@@ -63,7 +63,7 @@ func registerMCP(r *gin.Engine) error {
 	server := newCloudMCPServer()
 	access.fileLinks, access.revokeFileLinks = context.WithCancel(context.Background())
 	handler := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return server }, &mcp.StreamableHTTPOptions{Stateless: true, JSONResponse: true})
-	r.Any("/mcp", func(c *gin.Context) {
+	serveMCP := func(c *gin.Context) {
 		c.Header("Cache-Control", "no-store")
 		if origin := c.GetHeader("Origin"); origin != "" {
 			u, err := url.Parse(origin)
@@ -86,6 +86,16 @@ func registerMCP(r *gin.Engine) error {
 			c.AbortWithStatus(http.StatusUnauthorized)
 			return
 		}
+		if c.Request.URL.Path == scriptSkillArchivePath {
+			archive, err := scriptSkillArchive()
+			if err != nil {
+				c.AbortWithStatus(http.StatusInternalServerError)
+				return
+			}
+			c.Header("Content-Disposition", `attachment; filename="xxtouch-script.zip"`)
+			c.Data(http.StatusOK, "application/zip", archive)
+			return
+		}
 		req := c.Request
 		req.Body = http.MaxBytesReader(c.Writer, req.Body, 4<<20)
 		ctx := context.WithValue(req.Context(), mcpContextKey{}, mcpRequestInfo{
@@ -94,7 +104,9 @@ func registerMCP(r *gin.Engine) error {
 			language:      req.Header.Get("Accept-Language"), fileLinks: fileLinks,
 		})
 		handler.ServeHTTP(c.Writer, req.WithContext(ctx))
-	})
+	}
+	r.Any("/mcp", serveMCP)
+	r.GET(scriptSkillArchivePath, serveMCP)
 	return nil
 }
 

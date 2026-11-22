@@ -1,0 +1,3 @@
+[submodule "server/shared/xxtouch-script-skill"]
+	path = server/shared/xxtouch-script-skill
+	url = https://github.com/havonz/xxtouch-script-skill.git

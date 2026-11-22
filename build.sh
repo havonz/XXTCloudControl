@@ -18,6 +18,7 @@ require_cmd() {
 require_cmd go
 require_cmd npm
 require_cmd zip
+git -C "$ROOT_DIR" submodule update --init -- server/shared/xxtouch-script-skill
 
 # 支持的平台
 platforms=(

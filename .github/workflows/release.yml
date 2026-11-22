@@ -41,6 +41,31 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
+      - name: Resolve latest xxtouch-script release
+        id: script_skill
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          release=$(gh api repos/havonz/xxtouch-script-skill/releases/latest)
+          tag=$(jq -er '.tag_name | select(test("^v[0-9]{12}$"))' <<< "$release")
+          asset_id=$(jq -er '.assets[] | select(.name == "xxtouch-script.zip" and .state == "uploaded") | .id' <<< "$release")
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "asset_id=$asset_id" >> "$GITHUB_OUTPUT"
+          echo "Selected xxtouch-script $tag (release asset $asset_id)"
+
+      - name: Unpack selected xxtouch-script release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SKILL_TAG: ${{ steps.script_skill.outputs.tag }}
+          SKILL_ASSET_ID: ${{ steps.script_skill.outputs.asset_id }}
+        run: |
+          set -euo pipefail
+          gh api -H 'Accept: application/octet-stream' "repos/havonz/xxtouch-script-skill/releases/assets/$SKILL_ASSET_ID" > "$RUNNER_TEMP/xxtouch-script.zip"
+          mkdir -p "server/shared/xxtouch-script-skill/skills"
+          unzip -q "$RUNNER_TEMP/xxtouch-script.zip" -d "server/shared/xxtouch-script-skill/skills"
+          test "$(cat "server/shared/xxtouch-script-skill/skills/xxtouch-script/VERSION")" = "$SKILL_TAG"
+
       - name: Setup Node
         uses: actions/setup-node@v4
         with:

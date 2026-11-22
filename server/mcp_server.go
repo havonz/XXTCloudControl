@@ -2,11 +2,9 @@ package main
 
 import (
 	"context"
-	_ "embed"
 	"encoding/json"
 	"fmt"
 	"sort"
-	"strings"
 
 	"github.com/google/jsonschema-go/jsonschema"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -98,12 +96,6 @@ func compileMCPSchema(raw fields) *jsonschema.Resolved {
 	}
 	return resolved
 }
-
-//go:embed mcp_guide.md
-var cloudMCPGuide string
-
-//go:embed references/api/vpnconf.create.md
-var vpnCreateGuide string
 
 func newCloudMCPServer() *mcp.Server {
 	s := mcp.NewServer(&mcp.Implementation{Name: "xxtcloudcontrol-mcp", Version: Version}, &mcp.ServerOptions{Instructions: `Call known business IDs directly: tool_call({"tool":"backend_list_devices"}). Its data.total is the connected device count. For a definition use tool_info({"tools":"device_unlock"}). Use device_unlock or device_lock with a device udid, then check device_get_status system.is_locked. A queued distribution is not proof of execution.`})
@@ -197,24 +189,9 @@ func newCloudMCPServer() *mcp.Server {
 		}
 		return op.run(ctx, args)
 	})
-	add("skill_list", "List the built-in cloud control guides.", object(nil), true, func(context.Context, toolArgs) (any, error) {
-		return fields{"skills": []fields{{"skill": "xxtcloudcontrol", "description": "Device control, Lua debugging and cloud distribution.", "readCall": fields{"name": "skill_read", "args": fields{"skill": "xxtcloudcontrol"}}}}}, nil
-	})
-	add("skill_read", "Read the cloud control guide.", object(fields{"skill": word, "path": word}, "skill"), true, func(_ context.Context, a toolArgs) (any, error) {
-		if a.str("skill") != "xxtcloudcontrol" {
-			return nil, fmt.Errorf("unknown skill or path")
-		}
-		path := a.str("path")
-		var content string
-		switch path {
-		case "", "SKILL.md":
-			path, content = "SKILL.md", cloudMCPGuide
-		case "references/api/vpnconf.create.md":
-			content = vpnCreateGuide
-		default:
-			return nil, fmt.Errorf("unknown skill or path")
-		}
-		return fields{"skill": "xxtcloudcontrol", "path": path, "content": strings.TrimSpace(content)}, nil
-	})
+	add("skill_list", "List the bundled cloud control and device Lua skills.", object(nil), true, listCloudMCPSkills)
+	add("skill_read", "Read a bundled Skill text file. Omit path for SKILL.md. Continue with nextCursor on the same skill and path.", object(fields{
+		"skill": word, "path": word, "cursor": word, "maxBytes": integer(256, 32768),
+	}, "skill"), true, readCloudMCPSkill)
 	return s
 }

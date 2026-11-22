@@ -90,7 +90,7 @@ func apiAuthMiddleware() gin.HandlerFunc {
 // corsMiddleware provides CORS support
 func corsMiddleware() gin.HandlerFunc {
 	return func(c *gin.Context) {
-		if c.Request.URL.Path == "/mcp" {
+		if c.Request.URL.Path == "/mcp" || c.Request.URL.Path == scriptSkillArchivePath {
 			c.Next()
 			return
 		}

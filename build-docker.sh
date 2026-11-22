@@ -13,6 +13,7 @@ require_cmd() {
 }
 
 require_cmd docker
+git -C "$ROOT_DIR" submodule update --init -- server/shared/xxtouch-script-skill
 
 if ! docker buildx version >/dev/null 2>&1; then
     echo "Error: docker buildx not available. Please enable Buildx." >&2

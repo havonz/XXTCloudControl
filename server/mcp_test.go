@@ -1,6 +1,7 @@
 package main
 
 import (
+	"archive/zip"
 	"bytes"
 	"context"
 	"crypto/sha256"
@@ -8,6 +9,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io/fs"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -117,11 +119,100 @@ func TestCloudMCPAuthenticatedSession(t *testing.T) {
 		}
 		return result
 	}
-	for name, args := range map[string]fields{"tool_list": {}, "tool_info": {"tools": []string{"device_get_screenshot", "device_run_script_snippet"}}, "skill_list": {}, "skill_read": {"skill": "xxtcloudcontrol"}} {
+	for name, args := range map[string]fields{"tool_list": {}, "tool_info": {"tools": []string{"device_get_screenshot", "device_run_script_snippet"}}, "skill_read": {"skill": "xxtcloudcontrol"}} {
 		if call(name, args).IsError {
 			t.Fatal(name)
 		}
 	}
+	t.Run("bundled script skill", func(t *testing.T) {
+		if w := request("GET", scriptSkillArchivePath, "", "", false); w.Code != 401 {
+			t.Fatalf("anonymous archive returned %d", w.Code)
+		}
+		w := request("GET", scriptSkillArchivePath, token, "", false)
+		if w.Code != 200 {
+			t.Fatalf("archive returned %d", w.Code)
+		}
+		archive, err := zip.NewReader(bytes.NewReader(w.Body.Bytes()), int64(w.Body.Len()))
+		if err != nil {
+			t.Fatal(err)
+		}
+		versionFile, err := fs.ReadFile(archive, "xxtouch-script/VERSION")
+		if err != nil {
+			t.Fatal(err)
+		}
+		wantVersion := strings.TrimSpace(string(versionFile))
+		if _, err := time.Parse("v200601021504", wantVersion); err != nil {
+			t.Fatal(err)
+		}
+		var catalog struct {
+			Data struct {
+				Skills []struct{ Skill, DownloadURL, Version string }
+			}
+		}
+		result := call("skill_list", fields{})
+		if err := json.Unmarshal([]byte(result.Content[0].(*mcp.TextContent).Text), &catalog); err != nil {
+			t.Fatal(err)
+		}
+		var names []string
+		for _, entry := range catalog.Data.Skills {
+			names = append(names, entry.Skill)
+			if entry.Skill == "xxtouch-script" && entry.Version != wantVersion {
+				t.Fatalf("catalog version %q, want %q", entry.Version, wantVersion)
+			}
+			if entry.Skill == "xxtouch-script" && entry.DownloadURL != ts.URL+scriptSkillArchivePath {
+				t.Fatalf("unexpected download URL %q", entry.DownloadURL)
+			}
+		}
+		if !slices.Contains(names, "xxtcloudcontrol") || !slices.Contains(names, "xxtouch-script") {
+			t.Fatalf("unexpected catalog %v", names)
+		}
+		for _, tc := range []struct{ skill, path, member string }{
+			{"xxtouch-script", "", "SKILL.md"},
+			{"xxtouch-script", "references/api-index.tsv", "references/api-index.tsv"},
+			{"xxtouch-script", "references/api/vpnconf.md", "references/api/vpnconf.md"},
+			{"xxtcloudcontrol", "references/api/vpnconf.create.md", "references/api/vpnconf.md"},
+		} {
+			want, err := fs.ReadFile(archive, "xxtouch-script/"+tc.member)
+			if err != nil {
+				t.Fatal(err)
+			}
+			args := fields{"skill": tc.skill, "maxBytes": 2051}
+			if tc.path != "" {
+				args["path"] = tc.path
+			}
+			var got strings.Builder
+			for {
+				result := call("skill_read", args)
+				var reply struct {
+					Data struct {
+						Content, NextCursor, Version string
+						Offset                       int
+					}
+				}
+				if result.IsError || json.Unmarshal([]byte(result.Content[0].(*mcp.TextContent).Text), &reply) != nil {
+					t.Fatalf("could not read %s/%s", tc.skill, tc.path)
+				}
+				page := reply.Data
+				if page.Version != wantVersion {
+					t.Fatalf("page version %q, want %q", page.Version, wantVersion)
+				}
+				if page.Offset != got.Len() || len(page.Content) == 0 || len(page.Content) > 2051 {
+					t.Fatal("incorrect page bounds")
+				}
+				got.WriteString(page.Content)
+				if page.NextCursor == "" {
+					break
+				}
+				args["cursor"] = page.NextCursor
+			}
+			if got.String() != string(want) {
+				t.Fatalf("pages differ from archive: %s", tc.member)
+			}
+		}
+		if !call("skill_read", fields{"skill": "xxtouch-script", "path": "../mcp_guide.md"}).IsError {
+			t.Fatal("accepted a path outside the skill")
+		}
+	})
 	for _, key := range []string{"tool", "tool_name"} {
 		if call("tool_info", fields{key: "device_unlock"}).IsError {
 			t.Fatalf("could not look up device_unlock with %s", key)
