@@ -102,6 +102,9 @@ func compileMCPSchema(raw fields) *jsonschema.Resolved {
 //go:embed mcp_guide.md
 var cloudMCPGuide string
 
+//go:embed references/api/vpnconf.create.md
+var vpnCreateGuide string
+
 func newCloudMCPServer() *mcp.Server {
 	s := mcp.NewServer(&mcp.Implementation{Name: "xxtcloudcontrol-mcp", Version: Version}, &mcp.ServerOptions{Instructions: `Call known business IDs directly: tool_call({"tool":"backend_list_devices"}). Its data.total is the connected device count. For a definition use tool_info({"tools":"device_unlock"}). Use device_unlock or device_lock with a device udid, then check device_get_status system.is_locked. A queued distribution is not proof of execution.`})
 	catalog := map[string]mcpOperation{}
@@ -198,10 +201,20 @@ func newCloudMCPServer() *mcp.Server {
 		return fields{"skills": []fields{{"skill": "xxtcloudcontrol", "description": "Device control, Lua debugging and cloud distribution.", "readCall": fields{"name": "skill_read", "args": fields{"skill": "xxtcloudcontrol"}}}}}, nil
 	})
 	add("skill_read", "Read the cloud control guide.", object(fields{"skill": word, "path": word}, "skill"), true, func(_ context.Context, a toolArgs) (any, error) {
-		if a.str("skill") != "xxtcloudcontrol" || (a.str("path") != "" && a.str("path") != "SKILL.md") {
+		if a.str("skill") != "xxtcloudcontrol" {
 			return nil, fmt.Errorf("unknown skill or path")
 		}
-		return fields{"skill": "xxtcloudcontrol", "path": "SKILL.md", "content": strings.TrimSpace(cloudMCPGuide)}, nil
+		path := a.str("path")
+		var content string
+		switch path {
+		case "", "SKILL.md":
+			path, content = "SKILL.md", cloudMCPGuide
+		case "references/api/vpnconf.create.md":
+			content = vpnCreateGuide
+		default:
+			return nil, fmt.Errorf("unknown skill or path")
+		}
+		return fields{"skill": "xxtcloudcontrol", "path": path, "content": strings.TrimSpace(content)}, nil
 	})
 	return s
 }
