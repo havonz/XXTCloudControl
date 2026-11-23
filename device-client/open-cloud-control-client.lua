@@ -312,6 +312,7 @@ local log_stream_buffer_size = 0
 local log_stream_seq = 0
 local log_stream_flush_timer = nil
 local log_stream_sse_buffer = ''
+local log_stream_sse_pos = 1
 local log_stream_sse_lines = nil
 local log_reconnect_delay_ms = 1000
 local log_reconnect_max_delay_ms = 10000
@@ -380,6 +381,7 @@ local function log_stream_stop()
     log_stream_buffer = {}
     log_stream_buffer_size = 0
     log_stream_sse_buffer = ''
+    log_stream_sse_pos = 1
     log_stream_sse_lines = nil
     log_reconnect_scheduled = false
     log_reconnect_generation = log_reconnect_generation + 1
@@ -425,6 +427,7 @@ function log_stream_start()
             end, 'main')
     end
     log_stream_sse_buffer = ''
+    log_stream_sse_pos = 1
     log_stream_sse_lines = nil
 
     local function sse_dispatch_event()
@@ -442,14 +445,19 @@ function log_stream_start()
         if type(chunk) ~= 'string' or chunk == '' then
             return
         end
+        -- 日志发送可能触发停止或重连，读取位置必须和共享缓冲一起复位。
+        if log_stream_sse_pos > 1 then
+            log_stream_sse_buffer = log_stream_sse_buffer:sub(log_stream_sse_pos)
+            log_stream_sse_pos = 1
+        end
         log_stream_sse_buffer = log_stream_sse_buffer .. chunk
         while true do
-            local idx = log_stream_sse_buffer:find('\n', 1, true)
+            local idx = log_stream_sse_buffer:find('\n', log_stream_sse_pos, true)
             if not idx then
                 break
             end
-            local line = log_stream_sse_buffer:sub(1, idx - 1)
-            log_stream_sse_buffer = log_stream_sse_buffer:sub(idx + 1)
+            local line = log_stream_sse_buffer:sub(log_stream_sse_pos, idx - 1)
+            log_stream_sse_pos = idx + 1
             if line:sub(-1) == '\r' then
                 line = line:sub(1, -2)
             end
@@ -467,6 +475,10 @@ function log_stream_start()
                 end
                 log_stream_sse_lines[#log_stream_sse_lines + 1] = data
             end
+        end
+        if log_stream_sse_pos > 1 then
+            log_stream_sse_buffer = log_stream_sse_buffer:sub(log_stream_sse_pos)
+            log_stream_sse_pos = 1
         end
     end
 
