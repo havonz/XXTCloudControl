@@ -2,6 +2,7 @@ import '../../i18n/__tests__/preloadLocales';
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import {
   WebSocketService,
+  DeviceDisconnectedError,
   supportsGlobalHardwareKeyboard,
   type Device,
 } from '../WebSocketService';
@@ -374,6 +375,49 @@ describe('WebSocketService script message updates', () => {
       { name: 'folder', type: 'directory', modification: 123, dev: 1, ino: 42 }, { name: 'payload', type: 'file', size: 24 },
     ]);
     expect((service as any).pendingRequestsById.size).toBe(0);
+    service.disconnect();
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('设备离线立即结束该设备的请求，不影响其它设备或等待超时计时器', async () => {
+    vi.useFakeTimers();
+    const service = new WebSocketService('ws://127.0.0.1:46980/api/ws', 'password');
+    service.connect();
+    const socket = FakeWebSocket.instances[0];
+    socket.open();
+    socket.onmessage?.({ data: JSON.stringify({ type: 'control/devices', body: {
+      'device-a': {}, 'device-b': {},
+    } }) });
+    const copying = service.sendCommandAsync(['device-a'], 'file/copy', { from: '/a', to: '/b' }, 300_000);
+    const rejected = expect(copying).rejects.toBeInstanceOf(DeviceDisconnectedError);
+    const listing = service.listFilesAsync('device-b', '/res');
+    const listRequest = JSON.parse(socket.sent.at(-1)!);
+    socket.onmessage?.({ data: JSON.stringify({ type: 'device/disconnect', body: 'device-a' }) });
+    await rejected;
+    expect(service.getConnectionStatus()).toBe('connected');
+    expect((service as any).pendingRequestsById.size).toBe(1);
+    socket.onmessage?.({ data: JSON.stringify({ type: 'file/list', requestId: listRequest.body.requestId, udid: 'device-b', body: [] }) });
+    await expect(listing).resolves.toEqual([]);
+    await vi.advanceTimersByTimeAsync(50);
+    expect((service as any).pendingRequestsById.size).toBe(0);
+    expect(vi.getTimerCount()).toBe(0);
+    service.disconnect();
+  });
+
+  it('多设备请求的一个目标离线后，仍接受其它目标的回复', async () => {
+    vi.useFakeTimers();
+    const service = new WebSocketService('ws://127.0.0.1:46980/api/ws', 'password');
+    service.connect();
+    const socket = FakeWebSocket.instances[0];
+    socket.open();
+    socket.onmessage?.({ data: JSON.stringify({ type: 'control/devices', body: {} }) });
+    const request = service.sendCommandAsync(['device-a', 'device-b'], 'file/list', { path: '/res' });
+    const sent = JSON.parse(socket.sent.at(-1)!);
+    socket.onmessage?.({ data: JSON.stringify({ type: 'device/disconnect', body: 'device-a' }) });
+    expect((service as any).pendingRequestsById.size).toBe(1);
+    const reply = { type: 'file/list', requestId: sent.body.requestId, udid: 'device-b', body: [] };
+    socket.onmessage?.({ data: JSON.stringify(reply) });
+    await expect(request).resolves.toEqual(reply);
     service.disconnect();
     expect(vi.getTimerCount()).toBe(0);
   });

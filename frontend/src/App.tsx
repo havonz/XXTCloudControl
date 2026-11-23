@@ -1,7 +1,7 @@
 import { Component, createSignal, onCleanup, createMemo, createEffect, lazy, Show } from 'solid-js';
 import { Portal } from 'solid-js/web';
 import { useToast } from './components/ToastContext';
-import { WebSocketService, type Device, type DeviceFileEntry } from './services/WebSocketService';
+import { WebSocketService, DeviceDisconnectedError, type Device, type DeviceFileEntry, type DeviceFileMutation } from './services/WebSocketService';
 import { AuthService, LoginCredentials } from './services/AuthService';
 import { createGroupStore } from './services/GroupStore';
 import { createDeviceSelectionCoordinator } from './services/DeviceSelectionCoordinator';
@@ -99,7 +99,6 @@ const App: Component = () => {
   const [fileList, setFileList] = createSignal<DeviceFileEntry[]>([]);
   let fileListRequest = 0;
   let fileBrowserPath = '/lua/scripts';
-  let fileMutationRefreshTimer: ReturnType<typeof setTimeout> | null = null;
   const [isLoadingFiles, setIsLoadingFiles] = createSignal(false);
   
   // Mobile UI state
@@ -500,7 +499,6 @@ const App: Component = () => {
 
   onCleanup(() => {
     disposed = true;
-    if (fileMutationRefreshTimer) clearTimeout(fileMutationRefreshTimer);
     document.removeEventListener('contextmenu', handleGlobalContextMenu);
     document.removeEventListener('keydown', handleGlobalKeyDown);
     document.removeEventListener('pointerdown', handleGlobalPointerDown, true);
@@ -857,47 +855,58 @@ const App: Component = () => {
     return wsService.listFilesAsync(deviceUdid, path);
   };
 
-  const handleFileMutation = async (
+  const handleFileMutations = async (
     deviceUdid: string,
-    type: 'file/delete' | 'file/put' | 'file/move' | 'file/copy',
-    body: { path: string; directory?: boolean } | { from: string; to: string },
+    operations: DeviceFileMutation[],
   ) => {
     const connection = wsService;
-    try {
-      if (!connection) throw new Error(t('websocket.not_connected'));
-      // 目录复制、移动可能耗时较长，不能使用短控制命令的十秒等待窗口。
-      const response = await connection.sendCommandAsync([deviceUdid], type, body, 300_000);
-      if (response.error) {
-        throw new Error(localizeApiError(response, t, t('common.failed')).message);
+    if (!connection || connection.getConnectionStatus() !== 'connected') {
+      toast.showError(t('websocket.not_connected'));
+      return;
+    }
+    if (!connection.getDevices().some(device => device.udid === deviceUdid)) {
+      toast.showError(t('error.device.offline'));
+      return;
+    }
+    let deviceDisconnected = false;
+    // 即使设备逐个缓慢回复，也等整批处理结束再读取目录。
+    await Promise.all(operations.map(async ({ type, body }) => {
+      try {
+        // 目录复制、移动可能耗时较长，不能使用短控制命令的十秒等待窗口。
+        const response = await connection.sendCommandAsync([deviceUdid], type, body, 300_000);
+        if (response.error) {
+          throw new Error(localizeApiError(response, t, t('common.failed')).message);
+        }
+      } catch (error) {
+        if (error instanceof DeviceDisconnectedError) {
+          deviceDisconnected = true;
+        } else if (!disposed && wsService === connection) {
+          const path = 'path' in body ? body.path : body.to;
+          toast.showError(`${path}: ${error instanceof Error ? error.message : String(error)}`);
+        }
       }
-    } catch (error) {
+    }));
+    if (deviceDisconnected) {
       if (!disposed && wsService === connection) {
-        const path = 'path' in body ? body.path : body.to;
-        toast.showError(`${path}: ${error instanceof Error ? error.message : String(error)}`);
+        toast.showError(t('websocket.device_disconnected'));
       }
+      return;
     }
 
-    if (disposed || wsService !== connection || connection?.getConnectionStatus() !== 'connected'
+    if (disposed || wsService !== connection || connection.getConnectionStatus() !== 'connected'
       || !fileBrowserOpen() || fileBrowserDevice()?.udid !== deviceUdid) return;
     const directory = fileBrowserPath;
-    const paths = 'path' in body ? [body.path] : [body.from, body.to];
-    if (!paths.some(path => {
-      const normalized = '/' + path.replace(/^\/+|\/+$/g, '');
-      // mkdir_p 会连同缺失的父目录一起创建，当前目录也可能新增一级条目。
-      if ('path' in body && body.directory && normalized.startsWith(directory === '/' ? '/' : directory + '/')) return true;
-      return (normalized.slice(0, normalized.lastIndexOf('/')) || '/') === directory;
+    if (!operations.some(({ body }) => {
+      const paths = 'path' in body ? [body.path] : [body.from, body.to];
+      return paths.some(path => {
+        const normalized = '/' + path.replace(/^\/+|\/+$/g, '');
+        // mkdir_p 会连同缺失的父目录一起创建，当前目录也可能新增一级条目。
+        if ('path' in body && body.directory && normalized.startsWith(directory === '/' ? '/' : directory + '/')) return true;
+        return (normalized.slice(0, normalized.lastIndexOf('/')) || '/') === directory;
+      });
     })) return;
 
-    // 一批回执只合并刷新当前目录，期间发生导航或手动刷新则沿用新请求。
-    if (fileMutationRefreshTimer) clearTimeout(fileMutationRefreshTimer);
-    const request = fileListRequest;
-    fileMutationRefreshTimer = setTimeout(() => {
-      fileMutationRefreshTimer = null;
-      if (!disposed && wsService === connection && request === fileListRequest
-        && fileBrowserOpen() && fileBrowserDevice()?.udid === deviceUdid) {
-        void handleListFiles(deviceUdid, directory);
-      }
-    }, 50);
+    void handleListFiles(deviceUdid, directory);
   };
 
   const handleUploadSingleFile = async (deviceUdid: string, path: string, file: File) => {
@@ -1315,14 +1324,14 @@ const App: Component = () => {
             onClose={handleCloseFileBrowser}
             onListFiles={handleListFiles}
             onListFilesAsync={handleListFilesAsync}
-            onDeleteFile={(deviceUdid, path) => handleFileMutation(deviceUdid, 'file/delete', { path: path.trim() })}
-            onCreateDirectory={(deviceUdid, path) => handleFileMutation(deviceUdid, 'file/put', { path: path.trim(), directory: true })}
+            onDeleteFile={(deviceUdid, path) => handleFileMutations(deviceUdid, [{ type: 'file/delete', body: { path: path.trim() } }])}
+            onCreateDirectory={(deviceUdid, path) => handleFileMutations(deviceUdid, [{ type: 'file/put', body: { path: path.trim(), directory: true } }])}
             onUploadFile={handleUploadSingleFile}
             onUploadLargeFile={handleUploadLargeFile}
             onDownloadFile={handleDownloadFile}
             onDownloadLargeFile={handleDownloadLargeFile}
-            onMoveFile={(deviceUdid, from, to) => handleFileMutation(deviceUdid, 'file/move', { from: from.trim(), to: to.trim() })}
-            onCopyFile={(deviceUdid, from, to) => handleFileMutation(deviceUdid, 'file/copy', { from: from.trim(), to: to.trim() })}
+            onMoveFile={(deviceUdid, from, to) => handleFileMutations(deviceUdid, [{ type: 'file/move', body: { from: from.trim(), to: to.trim() } }])}
+            onMutateFiles={handleFileMutations}
             onReadFile={handleReadFile}
             onSelectScript={handleSelectScript}
             selectedScript={fileBrowserSelectedScript()}

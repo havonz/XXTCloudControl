@@ -66,7 +66,7 @@ describe('DeviceFileBrowser operation targets', () => {
     const props = {
       onListFiles: vi.fn(), onDeleteFile: vi.fn(), onCreateDirectory: vi.fn(),
       onUploadFile: vi.fn(async () => {}), onDownloadFile: vi.fn(), onMoveFile: vi.fn(),
-      onCopyFile: vi.fn(), onReadFile: vi.fn(), onSelectScript: vi.fn(),
+      onMutateFiles: vi.fn(), onReadFile: vi.fn(), onSelectScript: vi.fn(),
       ...overrides,
     };
     const host = document.createElement('div');
@@ -178,8 +178,10 @@ describe('DeviceFileBrowser operation targets', () => {
     button('common.select_mode').click();
     button('common.select_all').click();
     pending.resolve(true);
-    await vi.waitFor(() => expect(props.onDeleteFile).toHaveBeenCalledOnce());
-    expect(props.onDeleteFile).toHaveBeenCalledWith('device-a', '/lua/scripts/old.txt');
+    await vi.waitFor(() => expect(props.onMutateFiles).toHaveBeenCalledOnce());
+    expect(props.onMutateFiles).toHaveBeenCalledWith('device-a', [
+      { type: 'file/delete', body: { path: '/lua/scripts/old.txt' } },
+    ]);
     expect(button('files.unselect_all')).toBeTruthy();
   });
 

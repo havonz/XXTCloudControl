@@ -446,6 +446,7 @@
     "connection_failed": "Kết nối thất bại",
     "auth_timeout": "Xác thực quá thời gian. Hãy kiểm tra lại mật khẩu.",
     "disconnected": "WebSocket đã ngắt kết nối",
+    "device_disconnected": "Thiết bị đã ngắt kết nối. Chưa xác nhận được kết quả thao tác.",
     "connection_error": "Lỗi kết nối WebSocket",
     "not_connected": "WebSocket chưa kết nối hoặc chưa được xác thực",
     "request_id_failed": "Không thể tạo ID yêu cầu",

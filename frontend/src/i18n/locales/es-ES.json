@@ -446,6 +446,7 @@
     "connection_failed": "Error de conexión",
     "auth_timeout": "Se agotó el tiempo de autenticación. Comprueba la contraseña.",
     "disconnected": "WebSocket desconectado",
+    "device_disconnected": "El dispositivo se ha desconectado. El resultado de la operación no está confirmado.",
     "connection_error": "Error de conexión de WebSocket",
     "not_connected": "WebSocket no está conectado o autenticado",
     "request_id_failed": "No se pudo generar un ID de solicitud",

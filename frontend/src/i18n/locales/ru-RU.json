@@ -497,6 +497,7 @@
     "connection_failed": "Ошибка подключения",
     "auth_timeout": "Истекло время аутентификации. Проверьте правильность пароля.",
     "disconnected": "WebSocket отключён",
+    "device_disconnected": "Устройство отключено. Результат операции не подтверждён.",
     "connection_error": "Ошибка подключения WebSocket",
     "not_connected": "WebSocket не подключён или не прошёл аутентификацию",
     "request_id_failed": "Не удалось создать ID запроса",

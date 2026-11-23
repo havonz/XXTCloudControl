@@ -377,6 +377,7 @@
     "connection_failed": "接続に失敗しました",
     "auth_timeout": "認証がタイムアウトしました。パスワードが正しいか確認してください。",
     "disconnected": "WebSocket が切断されました",
+    "device_disconnected": "デバイスが切断されました。操作結果は確認できていません。",
     "connection_error": "WebSocket 接続エラー",
     "not_connected": "WebSocket が接続または認証されていません",
     "request_id_failed": "リクエスト ID を生成できませんでした",

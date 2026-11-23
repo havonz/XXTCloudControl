@@ -446,6 +446,7 @@
     "connection_failed": "Verbindung fehlgeschlagen",
     "auth_timeout": "Zeitüberschreitung bei der Authentifizierung. Prüfen Sie das Kennwort.",
     "disconnected": "WebSocket-Verbindung getrennt",
+    "device_disconnected": "Das Gerät ist offline. Das Ergebnis des Vorgangs ist unklar.",
     "connection_error": "WebSocket-Verbindungsfehler",
     "not_connected": "WebSocket ist nicht verbunden oder nicht authentifiziert",
     "request_id_failed": "Anfrage-ID konnte nicht erzeugt werden",

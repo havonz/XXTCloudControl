@@ -381,7 +381,7 @@ describe('App device file responses', () => {
     expect(feedback.showError).toHaveBeenCalledTimes(4);
   });
 
-  it('复制等待实际回执，批量成功和失败回执合并刷新且不接受其它请求', async () => {
+  it('整批复制等待间隔较长的成功和失败回执，只刷新一次且不接受其它请求', async () => {
     const host = await open();
     reply(requests('file/list')[0], [file('first.txt'), file('second.txt')]);
     await vi.waitFor(() => expect(host.textContent).toContain('first.txt'));
@@ -403,6 +403,8 @@ describe('App device file responses', () => {
     expect(feedback.showError).not.toHaveBeenCalled();
 
     reply(copies[0], copies[0].body.body);
+    await vi.advanceTimersByTimeAsync(100);
+    expect(requests('file/list')).toHaveLength(2);
     reply(copies[1], copies[1].body.body, 'target exists');
     await vi.advanceTimersByTimeAsync(100);
     expect(requests('file/list')).toHaveLength(3);
@@ -428,7 +430,7 @@ describe('App device file responses', () => {
     expect(feedback.showError).not.toHaveBeenCalled();
   });
 
-  it('文件操作回执及已安排的刷新不会干扰后来切换的目录和设备', async () => {
+  it('文件操作期间切换目录和设备，完成后不刷新无关列表', async () => {
     const host = await open();
     reply(requests('file/list')[0], [file('first.txt'), file('second.txt')]);
     await vi.waitFor(() => expect(host.textContent).toContain('first.txt'));
@@ -454,5 +456,34 @@ describe('App device file responses', () => {
     expect(requests('file/list')).toHaveLength(4);
     expect(requests('file/list')[3].body.devices).toEqual(['device-b']);
     expect(requests('file/list')[3].body.body.path).toBe('/lua/scripts');
+  });
+
+  it('设备离线立即结束整批等待，只提示一次且不刷新或重发文件操作', async () => {
+    const host = await open();
+    reply(requests('file/list')[0], [file('first.txt'), file('second.txt')]);
+    await vi.waitFor(() => expect(host.textContent).toContain('first.txt'));
+    button('common.select_mode').click();
+    button('common.select_all').click();
+    button('common.copy').click();
+    button('files.files_root').click();
+    reply(requests('file/list')[1], []);
+    await vi.waitFor(() => expect(host.textContent).toContain(translate('en-US', 'files.empty')));
+
+    vi.useFakeTimers();
+    button('common.paste').click();
+    expect(requests('file/copy')).toHaveLength(2);
+    Socket.instances[0].receive({ type: 'device/disconnect', body: 'device-a' });
+    await vi.advanceTimersByTimeAsync(100);
+    expect(feedback.showError).toHaveBeenCalledExactlyOnceWith(translate('en-US', 'websocket.device_disconnected'));
+    expect(requests('file/list')).toHaveLength(2);
+    expect(Socket.instances[0].readyState).toBe(Socket.OPEN);
+    await vi.advanceTimersByTimeAsync(300_000);
+    expect(feedback.showError).toHaveBeenCalledTimes(1);
+    expect(requests('file/copy')).toHaveLength(2);
+
+    button('common.paste').click();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(feedback.showError).toHaveBeenLastCalledWith(translate('en-US', 'error.device.offline'));
+    expect(requests('file/copy')).toHaveLength(2);
   });
 });

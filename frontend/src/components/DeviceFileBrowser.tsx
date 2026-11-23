@@ -34,7 +34,7 @@ import ContextMenu, { ContextMenuButton, ContextMenuDivider } from './ContextMen
 import { debugLog } from '../utils/debugLogger';
 import { useI18n } from '../i18n';
 import { runWithConcurrency } from '../utils/runWithConcurrency';
-import type { DeviceFileEntry } from '../services/WebSocketService';
+import type { DeviceFileEntry, DeviceFileMutation } from '../services/WebSocketService';
 
 export type FileItem = DeviceFileEntry;
 
@@ -55,7 +55,7 @@ export interface DeviceFileBrowserProps {
   onDownloadFile: (deviceUdid: string, path: string) => void;
   onDownloadLargeFile?: (deviceUdid: string, path: string, fileName: string) => Promise<void>; // For files > 128KB  
   onMoveFile: (deviceUdid: string, fromPath: string, toPath: string) => void;
-  onCopyFile: (deviceUdid: string, fromPath: string, toPath: string) => void;
+  onMutateFiles: (deviceUdid: string, operations: DeviceFileMutation[]) => void;
   onReadFile: (deviceUdid: string, path: string) => Promise<string>;
   onSelectScript: (deviceUdid: string, scriptName: string) => void;
   selectedScript: string | null | undefined;
@@ -555,19 +555,19 @@ export default function DeviceFileBrowser(props: DeviceFileBrowserProps) {
       return;
     }
     
-    // 逐个执行复制或移动操作
-    for (const item of cb.items) {
+    const deviceUdid = props.deviceUdid;
+    const directory = currentPath();
+    const operations: DeviceFileMutation[] = cb.items.map(item => {
       const fromPath = cb.srcPath === '/' ? `/${item}` : `${cb.srcPath}/${item}`;
-      const toPath = currentPath() === '/' ? `/${item}` : `${currentPath()}/${item}`;
-      
-      if (cb.mode === 'copy') {
-        props.onCopyFile(props.deviceUdid, fromPath, toPath);
-      } else {
-        props.onMoveFile(props.deviceUdid, fromPath, toPath);
-      }
-    }
+      const toPath = directory === '/' ? `/${item}` : `${directory}/${item}`;
+      return {
+        type: cb.mode === 'copy' ? 'file/copy' : 'file/move',
+        body: { from: fromPath.trim(), to: toPath.trim() },
+      };
+    });
+    props.onMutateFiles(deviceUdid, operations);
     
-    // 剪切操作完成后清空剪贴板
+    // 提交后清空剪切记录，避免再次粘贴同一批源文件。
     if (cb.mode === 'cut') {
       setClipboard(null);
     }
@@ -848,15 +848,15 @@ export default function DeviceFileBrowser(props: DeviceFileBrowserProps) {
                     const items = [...selectedItems()];
                     const deviceUdid = props.deviceUdid;
                     const directory = currentPath();
-                    const deleteFile = props.onDeleteFile;
+                    const mutateFiles = props.onMutateFiles;
                     if (await dialog.confirm(t('files.batch_delete_confirm', { count: items.length }))) {
-                      // 批量删除
-                      for (const name of items) {
+                      const operations: DeviceFileMutation[] = items.map(name => {
                         const fullPath = directory === '/'
                           ? `/${name}` 
                           : `${directory}/${name}`;
-                        deleteFile(deviceUdid, fullPath);
-                      }
+                        return { type: 'file/delete', body: { path: fullPath.trim() } };
+                      });
+                      mutateFiles(deviceUdid, operations);
                       if (props.isOpen && props.deviceUdid === deviceUdid && currentPath() === directory) {
                         const remaining = new Set(selectedItems());
                         items.forEach(name => remaining.delete(name));

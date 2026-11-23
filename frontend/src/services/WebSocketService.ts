@@ -39,6 +39,17 @@ export interface DeviceFileEntry {
   ino?: number;
 }
 
+export type DeviceFileMutation =
+  | { type: 'file/delete' | 'file/put'; body: { path: string; directory?: boolean } }
+  | { type: 'file/move' | 'file/copy'; body: { from: string; to: string } };
+
+export class DeviceDisconnectedError extends Error {
+  constructor(readonly deviceUdid: string) {
+    super(serviceText('websocket.device_disconnected'));
+    this.name = 'DeviceDisconnectedError';
+  }
+}
+
 export interface DeviceMessageUpdate {
   message?: string;
   messageCode?: string;
@@ -755,7 +766,13 @@ export class WebSocketService {
     // 处理设备断开连接消息
     if (message.type === 'device/disconnect' && message.body) {
       const udid = message.body;
-
+      for (const [requestId, pending] of this.pendingRequestsById) {
+        // 多设备请求仍可由其它在线目标回复，只有最后一个目标离线才结束等待。
+        if (!pending.deviceUdids.delete(udid) || pending.deviceUdids.size > 0) continue;
+        clearTimeout(pending.timeout);
+        this.pendingRequestsById.delete(requestId);
+        pending.reject(new DeviceDisconnectedError(udid));
+      }
       this.removeDevice(udid);
       return;
     }

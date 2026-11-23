@@ -377,6 +377,7 @@
     "connection_failed": "连接失败",
     "auth_timeout": "认证超时，请检查密码是否正确",
     "disconnected": "WebSocket连接已断开",
+    "device_disconnected": "设备已离线，操作结果未确认。",
     "connection_error": "WebSocket连接错误",
     "not_connected": "WebSocket未连接或未认证",
     "request_id_failed": "无法生成请求 ID",

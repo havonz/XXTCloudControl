@@ -377,6 +377,7 @@
     "connection_failed": "連線失敗",
     "auth_timeout": "驗證逾時。請確認密碼是否正確。",
     "disconnected": "WebSocket 已中斷連線",
+    "device_disconnected": "裝置已離線，操作結果尚未確認。",
     "connection_error": "WebSocket 連線錯誤",
     "not_connected": "WebSocket 未連線或未驗證",
     "request_id_failed": "無法產生請求 ID",

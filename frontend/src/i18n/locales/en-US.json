@@ -377,6 +377,7 @@
     "connection_failed": "Connection failed",
     "auth_timeout": "Authentication timed out. Check whether the password is correct.",
     "disconnected": "WebSocket disconnected",
+    "device_disconnected": "Device disconnected. The operation result is unknown.",
     "connection_error": "WebSocket connection error",
     "not_connected": "WebSocket is not connected or authenticated",
     "request_id_failed": "Could not generate a request ID",
