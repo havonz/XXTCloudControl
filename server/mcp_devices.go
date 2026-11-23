@@ -206,23 +206,35 @@ func deviceMCPOperations() []mcpOperation {
 			required = []string{"action", "target"}
 		}
 		add("device_ui_element_"+kind, "Use the installed XXTouch UI element "+kind+" API. Requires device support.", kind != "action", props, required, func(ctx context.Context, d cloudDevice, a toolArgs) (any, error) {
-			cap, err := d.json(ctx, "GET", "/api/capabilities", nil)
-			if err != nil {
-				var remote *deviceHTTPError
-				if errors.As(err, &remote) && (remote.status == 404 || remote.status == 405 || remote.status == 501) {
-					return nil, errors.New("device does not support the UI element capability API")
-				}
-				return nil, fmt.Errorf("UI capability check failed: %w", err)
-			}
-			envelope, _ := cap.(map[string]any)
-			data, _ := envelope["data"].(map[string]any)
-			features, _ := data["features"].(map[string]any)
 			flag := "uiElementOpenAPI"
 			if kind == "snapshot" {
 				flag = "uiElementInspector"
 			}
-			if features[flag] != true {
-				return nil, fmt.Errorf("device does not support %s", flag)
+			d.conn.mu.Lock()
+			supported := d.conn.uiElementFeatures[flag]
+			d.conn.mu.Unlock()
+			if !supported {
+				cap, err := d.json(ctx, "GET", "/api/capabilities", nil)
+				if err != nil {
+					var remote *deviceHTTPError
+					if errors.As(err, &remote) && (remote.status == 404 || remote.status == 405 || remote.status == 501) {
+						return nil, errors.New("device does not support the UI element capability API")
+					}
+					return nil, fmt.Errorf("UI capability check failed: %w", err)
+				}
+				envelope, _ := cap.(map[string]any)
+				data, _ := envelope["data"].(map[string]any)
+				features, _ := data["features"].(map[string]any)
+				if features[flag] != true {
+					return nil, fmt.Errorf("device does not support %s", flag)
+				}
+				// 能力声明随设备版本固定；只复用当前连接确认过的支持结果，失败仍允许重试。
+				d.conn.mu.Lock()
+				d.conn.uiElementFeatures = map[string]bool{
+					"uiElementOpenAPI":   features["uiElementOpenAPI"] == true,
+					"uiElementInspector": features["uiElementInspector"] == true,
+				}
+				d.conn.mu.Unlock()
 			}
 			delete(a, "udid")
 			endpoint := kind
@@ -242,7 +254,13 @@ func deviceMCPOperations() []mcpOperation {
 				a = toolArgs{"method": "get_ui_snapshot_once", "options": opts}
 				endpoint = "query"
 			}
-			return d.json(ctx, "POST", "/api/ui-element/"+endpoint, a)
+			result, err := d.json(ctx, "POST", "/api/ui-element/"+endpoint, a)
+			if err != nil {
+				d.conn.mu.Lock()
+				d.conn.uiElementFeatures = nil
+				d.conn.mu.Unlock()
+			}
+			return result, err
 		})
 	}
 	return ops

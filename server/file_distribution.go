@@ -42,7 +42,8 @@ func prepareFilePushSource(c *gin.Context, req filePushRequest) *filePushSource 
 		jsonError(c, http.StatusBadRequest, err.Error())
 		return nil
 	}
-	if staged, ok := c.Request.Context().Value(mcpStageKey{}).(mcpDistributionSource); ok {
+	staged, isStaged := c.Request.Context().Value(mcpStageKey{}).(mcpDistributionSource)
+	if isStaged {
 		filePath = staged.path
 	}
 	info, err := os.Stat(filePath)
@@ -60,7 +61,7 @@ func prepareFilePushSource(c *gin.Context, req filePushRequest) *filePushSource 
 	}
 
 	source := &filePushSource{path: filePath, size: info.Size()}
-	if staged, ok := c.Request.Context().Value(mcpStageKey{}).(mcpDistributionSource); ok {
+	if isStaged {
 		source.targets = staged.targets
 	}
 	if info.Size() < 128*1024 {
@@ -79,10 +80,13 @@ func prepareFilePushSource(c *gin.Context, req filePushRequest) *filePushSource 
 			return nil
 		}
 	} else {
-		source.md5, err = md5Cache.get(filePath, info)
-		if err != nil {
-			jsonError(c, http.StatusInternalServerError, "failed to read file")
-			return nil
+		source.md5 = staged.fileMD5[filePath]
+		if source.md5 == "" {
+			source.md5, err = md5Cache.get(filePath, info)
+			if err != nil {
+				jsonError(c, http.StatusInternalServerError, "failed to read file")
+				return nil
+			}
 		}
 	}
 	return source

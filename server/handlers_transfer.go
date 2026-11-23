@@ -305,10 +305,9 @@ func cleanupExpiredTokens() {
 	sharedTempRefs.Unlock()
 
 	deviceFileTransfers.Lock()
-	for requestID, transfer := range deviceFileTransfers.byID {
+	for _, transfer := range deviceFileTransfers.byID {
 		if !transfer.expiresAt.IsZero() && !now.Before(transfer.expiresAt) {
-			delete(deviceFileTransfers.byPath, transfer.key)
-			delete(deviceFileTransfers.byID, requestID)
+			removeDeviceFileTransferLocked(transfer)
 		}
 	}
 	deviceFileTransfers.Unlock()

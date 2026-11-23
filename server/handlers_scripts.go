@@ -794,13 +794,17 @@ func getSelectableScriptPath(basePath string, name string, isDir bool) (string, 
 	return "", false
 }
 
-func calculateLargeFileMD5(filesToSend []scriptFileData) map[string]md5Result {
+func calculateLargeFileMD5(filesToSend []scriptFileData, knownHashes map[string]string) map[string]md5Result {
 	largeFileMD5 := make(map[string]md5Result)
 	for _, f := range filesToSend {
 		if f.Data != "" {
 			continue
 		}
 		if _, exists := largeFileMD5[f.SourcePath]; exists {
+			continue
+		}
+		if hash, ok := knownHashes[f.SourcePath]; ok {
+			largeFileMD5[f.SourcePath] = md5Result{hash: hash}
 			continue
 		}
 
@@ -1245,8 +1249,15 @@ func validateScriptRequestConfig(scriptPath string, devices []string, configInde
 	}
 
 	validated := make(map[string]struct{})
+	seenConfigs := make(map[uintptr]struct{})
 	for _, udid := range devices {
 		groupConfig := configIndex[udid]
+		// 同组设备共享配置实例，先跳过重复引用，避免为去重反复合并和序列化。
+		configID := reflect.ValueOf(groupConfig).Pointer()
+		if _, ok := seenConfigs[configID]; ok {
+			continue
+		}
+		seenConfigs[configID] = struct{}{}
 		effectiveConfig := baseConfig
 		if groupConfig != nil {
 			effectiveConfig = mergeScriptConfig(baseConfig, groupConfig)

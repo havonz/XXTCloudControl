@@ -27,7 +27,8 @@ func prepareScriptDistribution(c *gin.Context, req scriptSendRequest) *scriptDis
 		return nil
 	}
 	scriptPath, scriptName := resolved.absPath, resolved.normalizedName
-	if staged, ok := c.Request.Context().Value(mcpStageKey{}).(mcpDistributionSource); ok {
+	staged, isStaged := c.Request.Context().Value(mcpStageKey{}).(mcpDistributionSource)
+	if isStaged {
 		scriptPath = staged.path
 	}
 	fileInfo, err := os.Stat(scriptPath)
@@ -73,7 +74,7 @@ func prepareScriptDistribution(c *gin.Context, req scriptSendRequest) *scriptDis
 	return &scriptDistribution{
 		files:        files,
 		largeFiles:   largeFiles,
-		largeFileMD5: calculateLargeFileMD5(largeFiles),
+		largeFileMD5: calculateLargeFileMD5(largeFiles, staged.fileMD5),
 		runName:      runName,
 		sender:       newScriptFileSender(files, configIndex),
 	}

@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -123,77 +124,94 @@ func TestGroupsCreateHandler_SucceedsWhenSaveWorks(t *testing.T) {
 }
 
 func TestGroupsSetScriptConfigHandler_RollsBackMemoryWhenSaveFails(t *testing.T) {
-	setupPersistenceBrokenDataDir(t)
+	for _, tc := range []struct{ group, script string }{
+		{"g1", "new.lua"},
+		{"g1", "old.lua"},
+		{"new-group", "new.lua"},
+	} {
+		t.Run(tc.group+"/"+tc.script, func(t *testing.T) {
+			setupPersistenceBrokenDataDir(t)
 
-	groupScriptConfigsMu.Lock()
-	backupConfigs := cloneGroupScriptConfigsSnapshot(groupScriptConfigs)
-	groupScriptConfigs = map[string]map[string]map[string]interface{}{
-		"g1": {"old.lua": {"k": "v"}},
-	}
-	expectedConfigs := cloneGroupScriptConfigsSnapshot(groupScriptConfigs)
-	groupScriptConfigsMu.Unlock()
-	t.Cleanup(func() {
-		groupScriptConfigsMu.Lock()
-		groupScriptConfigs = backupConfigs
-		groupScriptConfigsMu.Unlock()
-	})
+			groupScriptConfigsMu.Lock()
+			backupConfigs := cloneGroupScriptConfigs(groupScriptConfigs)
+			groupScriptConfigs = map[string]map[string]map[string]interface{}{
+				"g1":    {"old.lua": {"k": "v"}},
+				"other": {"keep.lua": {"nested": map[string]interface{}{"value": "keep"}}},
+			}
+			expectedConfigs := cloneGroupScriptConfigs(groupScriptConfigs)
+			groupScriptConfigsMu.Unlock()
+			t.Cleanup(func() {
+				groupScriptConfigsMu.Lock()
+				groupScriptConfigs = backupConfigs
+				groupScriptConfigsMu.Unlock()
+			})
 
-	w := performJSONRequestWithGroupID(
-		t,
-		http.MethodPost,
-		"/api/groups/g1/script-config",
-		"g1",
-		map[string]any{
-			"scriptPath": "new.lua",
-			"config":     map[string]any{"foo": "bar"},
-		},
-		groupsSetScriptConfigHandler,
-	)
-	if w.Code != http.StatusInternalServerError {
-		t.Fatalf("expected status 500, got %d body=%s", w.Code, w.Body.String())
-	}
+			w := performJSONRequestWithGroupID(
+				t,
+				http.MethodPost,
+				"/api/groups/g1/script-config",
+				tc.group,
+				map[string]any{
+					"scriptPath": tc.script,
+					"config":     map[string]any{"foo": "bar"},
+				},
+				groupsSetScriptConfigHandler,
+			)
+			if w.Code != http.StatusInternalServerError {
+				t.Fatalf("expected status 500, got %d body=%s", w.Code, w.Body.String())
+			}
 
-	groupScriptConfigsMu.RLock()
-	gotConfigs := cloneGroupScriptConfigsSnapshot(groupScriptConfigs)
-	groupScriptConfigsMu.RUnlock()
-	if !reflect.DeepEqual(gotConfigs, expectedConfigs) {
-		t.Fatalf("groupScriptConfigs changed after failed save, expected=%v got=%v", expectedConfigs, gotConfigs)
+			groupScriptConfigsMu.RLock()
+			gotConfigs := cloneGroupScriptConfigs(groupScriptConfigs)
+			groupScriptConfigsMu.RUnlock()
+			if !reflect.DeepEqual(gotConfigs, expectedConfigs) {
+				t.Fatalf("groupScriptConfigs changed after failed save, expected=%v got=%v", expectedConfigs, gotConfigs)
+			}
+		})
 	}
 }
 
 func TestGroupsDeleteScriptConfigHandler_RollsBackMemoryWhenSaveFails(t *testing.T) {
-	setupPersistenceBrokenDataDir(t)
+	for _, scripts := range []map[string]map[string]interface{}{
+		{"old.lua": {"k": "v"}},
+		{"old.lua": {"k": "v"}, "keep.lua": {"nested": map[string]interface{}{"value": "keep"}}},
+	} {
+		t.Run(fmt.Sprint(len(scripts)), func(t *testing.T) {
+			setupPersistenceBrokenDataDir(t)
 
-	groupScriptConfigsMu.Lock()
-	backupConfigs := cloneGroupScriptConfigsSnapshot(groupScriptConfigs)
-	groupScriptConfigs = map[string]map[string]map[string]interface{}{
-		"g1": {"old.lua": {"k": "v"}},
-	}
-	expectedConfigs := cloneGroupScriptConfigsSnapshot(groupScriptConfigs)
-	groupScriptConfigsMu.Unlock()
-	t.Cleanup(func() {
-		groupScriptConfigsMu.Lock()
-		groupScriptConfigs = backupConfigs
-		groupScriptConfigsMu.Unlock()
-	})
+			groupScriptConfigsMu.Lock()
+			backupConfigs := cloneGroupScriptConfigs(groupScriptConfigs)
+			groupScriptConfigs = map[string]map[string]map[string]interface{}{
+				"g1":    scripts,
+				"other": {"keep.lua": {"value": "keep"}},
+			}
+			expectedConfigs := cloneGroupScriptConfigs(groupScriptConfigs)
+			groupScriptConfigsMu.Unlock()
+			t.Cleanup(func() {
+				groupScriptConfigsMu.Lock()
+				groupScriptConfigs = backupConfigs
+				groupScriptConfigsMu.Unlock()
+			})
 
-	w := performJSONRequestWithGroupID(
-		t,
-		http.MethodDelete,
-		"/api/groups/g1/script-config?script=old.lua",
-		"g1",
-		nil,
-		groupsDeleteScriptConfigHandler,
-	)
-	if w.Code != http.StatusInternalServerError {
-		t.Fatalf("expected status 500, got %d body=%s", w.Code, w.Body.String())
-	}
+			w := performJSONRequestWithGroupID(
+				t,
+				http.MethodDelete,
+				"/api/groups/g1/script-config?script=old.lua",
+				"g1",
+				nil,
+				groupsDeleteScriptConfigHandler,
+			)
+			if w.Code != http.StatusInternalServerError {
+				t.Fatalf("expected status 500, got %d body=%s", w.Code, w.Body.String())
+			}
 
-	groupScriptConfigsMu.RLock()
-	gotConfigs := cloneGroupScriptConfigsSnapshot(groupScriptConfigs)
-	groupScriptConfigsMu.RUnlock()
-	if !reflect.DeepEqual(gotConfigs, expectedConfigs) {
-		t.Fatalf("groupScriptConfigs changed after failed save, expected=%v got=%v", expectedConfigs, gotConfigs)
+			groupScriptConfigsMu.RLock()
+			gotConfigs := cloneGroupScriptConfigs(groupScriptConfigs)
+			groupScriptConfigsMu.RUnlock()
+			if !reflect.DeepEqual(gotConfigs, expectedConfigs) {
+				t.Fatalf("groupScriptConfigs changed after failed save, expected=%v got=%v", expectedConfigs, gotConfigs)
+			}
+		})
 	}
 }
 

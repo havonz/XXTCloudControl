@@ -370,14 +370,20 @@ func groupsSetScriptConfigHandler(c *gin.Context) {
 	}
 
 	groupScriptConfigsMu.Lock()
-	backupConfigs := cloneGroupScriptConfigsSnapshot(groupScriptConfigs)
-	if _, ok := groupScriptConfigs[groupID]; !ok {
-		groupScriptConfigs[groupID] = make(map[string]map[string]interface{})
+	previous, existed := groupScriptConfigs[groupID]
+	scripts := make(map[string]map[string]interface{}, len(previous)+1)
+	for name, config := range previous {
+		scripts[name] = config
 	}
-	groupScriptConfigs[groupID][req.ScriptPath] = req.Config
+	scripts[req.ScriptPath] = req.Config
+	groupScriptConfigs[groupID] = scripts
 
 	if err := saveGroupScriptConfigsLocked(); err != nil {
-		groupScriptConfigs = backupConfigs
+		if existed {
+			groupScriptConfigs[groupID] = previous
+		} else {
+			delete(groupScriptConfigs, groupID)
+		}
 		groupScriptConfigsMu.Unlock()
 		jsonErrorWithDetail(c, http.StatusInternalServerError, "error.config.save_failed", err.Error())
 		return
@@ -398,16 +404,25 @@ func groupsDeleteScriptConfigHandler(c *gin.Context) {
 	}
 
 	groupScriptConfigsMu.Lock()
-	backupConfigs := cloneGroupScriptConfigsSnapshot(groupScriptConfigs)
-	if scripts, ok := groupScriptConfigs[groupID]; ok {
-		delete(scripts, scriptPath)
+	previous, existed := groupScriptConfigs[groupID]
+	if existed {
+		scripts := make(map[string]map[string]interface{}, len(previous))
+		for name, config := range previous {
+			if name != scriptPath {
+				scripts[name] = config
+			}
+		}
 		if len(scripts) == 0 {
 			delete(groupScriptConfigs, groupID)
+		} else {
+			groupScriptConfigs[groupID] = scripts
 		}
 	}
 
 	if err := saveGroupScriptConfigsLocked(); err != nil {
-		groupScriptConfigs = backupConfigs
+		if existed {
+			groupScriptConfigs[groupID] = previous
+		}
 		groupScriptConfigsMu.Unlock()
 		jsonErrorWithDetail(c, http.StatusInternalServerError, "error.config.save_failed", err.Error())
 		return

@@ -7,7 +7,7 @@
 1. 服务器文件浏览器相关接口：
 `/api/server-files/list|upload|create|rename|read|save|download|delete|batch-copy|batch-move`
 2. 从服务器文件浏览器发送文件到设备：
-`POST /api/transfer/push-to-device`（由前端递归收集文件后逐个调用）
+`POST /api/transfer/push-to-device`、`POST /api/transfer/push-to-devices`（由前端递归收集文件后按文件调用，批量接口在一次请求内分发到多台设备）
 3. 脚本列表与发送脚本：
 `GET /api/scripts/selectable`、`POST /api/scripts/send`、`POST /api/scripts/send-and-start`
 
@@ -35,12 +35,12 @@
 
 ## 4. 发送文件到设备语义（服务器文件浏览器）
 
-前端在发送前会先递归收集要发送的文件列表，然后逐个调用 `push-to-device`。
+前端在发送前会先递归收集要发送的文件列表，然后逐个文件调用 `push-to-devices`，等待本文件的批量结果后再发送下一个文件。
 
 ### 4.1 选中“文件符号连接”
 
 1. 前端按文件条目发送该路径。
-2. 后端 `push-to-device` 使用 `os.Stat` / `os.ReadFile` 读取，行为为跟随符号连接到目标文件。
+2. 后端 `push-to-device`／`push-to-devices` 共用文件准备逻辑，使用 `os.Stat` / `os.ReadFile` 读取，行为为跟随符号连接到目标文件。
 3. 实际发送到设备的是目标文件内容。
 
 ### 4.2 选中“目录符号连接”
@@ -75,4 +75,10 @@
 1. 原始路径输入仍有路径穿越校验（防 `..` 逃逸）。
 2. 校验是“路径字符串级别”的边界约束，不阻止符号连接指向 `data` 目录外目标。
 3. 因此，若在 `scripts/files/reports` 下放置指向外部路径的符号连接，读写/发送会按上述语义作用于其目标内容或目标目录（删除/复制/剪切符号连接本体除外）。
+
+## 8. MCP 分发边界
+
+上述允许符号连接访问外部目标的规则适用于管理面板。MCP 文件操作使用托管目录根，不允许通过符号连接扩大访问范围。分发前创建独立副本，原文件随后变化不会改变该次分发内容；大文件摘要随复制生成，仅供本次分发复用。复制期间源文件从小文件增长为大文件时，摘要以复制完成的副本为准。
+
+设备文件的冲突检查按设备隔离，仍保护正在传输的目标及其父目录。HTTP 发送结束不代表设备已完成写入或校验，必须等设备回执后释放占用；没有请求 ID 的旧客户端继续按路径匹配。
 

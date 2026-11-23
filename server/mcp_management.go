@@ -3,7 +3,9 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/md5"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -26,6 +28,7 @@ type mcpStageKey struct{}
 type mcpDistributionSource struct {
 	path    string
 	targets map[string]*SafeConn
+	fileMD5 map[string]string
 }
 
 func managedRoot(category string) (*os.Root, error) {
@@ -58,7 +61,7 @@ func managedName(raw string, allowRoot bool) (string, error) {
 }
 
 // The snapshot also pins the contents of large files until the device redeems its transfer token.
-func stageMCPSource(ctx context.Context, root *os.Root, name string) (dir, source string, large bool, err error) {
+func stageMCPSource(ctx context.Context, root *os.Root, name string) (dir string, source mcpDistributionSource, err error) {
 	parent := filepath.Join(serverConfig.DataDir, ".mcp-staging")
 	if err = os.MkdirAll(parent, 0700); err != nil {
 		return
@@ -73,7 +76,8 @@ func stageMCPSource(ctx context.Context, root *os.Root, name string) (dir, sourc
 			os.RemoveAll(dir)
 		}
 	}()
-	source = filepath.Join(dir, "source")
+	source.path = filepath.Join(dir, "source")
+	source.fileMD5 = make(map[string]string)
 	err = fs.WalkDir(root.FS(), filepath.ToSlash(name), func(p string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
@@ -85,7 +89,7 @@ func stageMCPSource(ctx context.Context, root *os.Root, name string) (dir, sourc
 		if err != nil {
 			return err
 		}
-		dest := filepath.Join(source, rel)
+		dest := filepath.Join(source.path, rel)
 		if d.IsDir() {
 			return os.Mkdir(dest, 0700)
 		}
@@ -108,16 +112,37 @@ func stageMCPSource(ctx context.Context, root *os.Root, name string) (dir, sourc
 			return err
 		}
 		defer in.Close()
+		info, err := in.Stat()
+		if err != nil {
+			return err
+		}
 		out, err := os.OpenFile(dest, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
 		if err != nil {
 			return err
 		}
-		n, copyErr := io.Copy(out, in)
-		closeErr := out.Close()
-		if n >= scriptLargeFileThreshold || n == 0 {
-			large = true
+		// 大文件分发本就需要摘要，随独立副本一起生成，避免复制后再读一遍。
+		hash := md5.New()
+		var writer io.Writer = out
+		if info.Size() >= scriptLargeFileThreshold {
+			writer = io.MultiWriter(out, hash)
 		}
-		return errors.Join(copyErr, closeErr)
+		n, copyErr := io.Copy(writer, in)
+		closeErr := out.Close()
+		if err := errors.Join(copyErr, closeErr); err != nil {
+			return err
+		}
+		if n >= scriptLargeFileThreshold || n == 0 {
+			if n == 0 || info.Size() >= scriptLargeFileThreshold {
+				source.fileMD5[dest] = hex.EncodeToString(hash.Sum(nil))
+			} else {
+				// 源文件可能在复制期间长大，摘要仍须对应已固定的副本。
+				source.fileMD5[dest], err = calculateFileMD5(dest)
+				if err != nil {
+					return err
+				}
+			}
+		}
+		return nil
 	})
 	ok = err == nil
 	return
@@ -461,12 +486,12 @@ func managementMCPOperations() []mcpOperation {
 			}
 			defer root.Close()
 			targets := snapshotDeviceConns(ctx, ids)
-			dir, source, large, err := stageMCPSource(ctx, root, name)
+			dir, source, err := stageMCPSource(ctx, root, name)
 			if err != nil {
 				return nil, err
 			}
 			defer func() {
-				if large {
+				if len(source.fileMD5) > 0 {
 					time.AfterFunc(transferTokenTTLForTimeout(defaultTransferTimeoutSec)+time.Minute, func() { os.RemoveAll(dir) })
 				} else {
 					os.RemoveAll(dir)
@@ -480,7 +505,8 @@ func managementMCPOperations() []mcpOperation {
 			if op.path == "/push" {
 				body = fields{"serverBaseUrl": info.deviceBaseURL, "category": category, "path": a.str("sourcePath"), "targetPath": a.str("targetPath"), "deviceSNs": ids}
 			}
-			result, err := call(context.WithValue(ctx, mcpStageKey{}, mcpDistributionSource{source, targets}), "POST", op.path, body)
+			source.targets = targets
+			result, err := call(context.WithValue(ctx, mcpStageKey{}, source), "POST", op.path, body)
 			if err == nil && op.path == "/push" {
 				response := result.(map[string]any)
 				for _, v := range response["results"].([]any) {

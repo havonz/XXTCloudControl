@@ -177,7 +177,7 @@ func TestDeviceFileTransferExpirationAndStaleCompletion(t *testing.T) {
 	cleanupExpiredTokens()
 	deviceFileTransfers.Lock()
 	defer deviceFileTransfers.Unlock()
-	if len(deviceFileTransfers.byPath) != 1 || len(deviceFileTransfers.byID) != 1 || deviceFileTransfers.byID["new"] == nil {
+	if len(deviceFileTransfers.byDevice) != 1 || len(deviceFileTransfers.byDevice["device-a"]) != 1 || len(deviceFileTransfers.byID) != 1 || deviceFileTransfers.byID["new"] == nil {
 		t.Fatalf("expiration retained stale entries or removed active work: %v", deviceFileTransfers.byID)
 	}
 }
@@ -234,6 +234,39 @@ func TestFailedUploadCompletionReleasesDeviceFile(t *testing.T) {
 				t.Fatal("an immediate command failure retained a transfer")
 			}
 		})
+	}
+}
+
+func TestDeviceFileTransferCompletionKeepsOtherPathsAndDevices(t *testing.T) {
+	resetTransferTokensForTest()
+	t.Cleanup(resetTransferTokensForTest)
+	deadline := time.Now().Add(time.Minute)
+	for _, item := range []struct{ device, path, id string }{
+		{"a", "res/file.bin", "a-file"},
+		{"a", "res/other.bin", "a-other"},
+		{"b", "res/file.bin", "b-file"},
+	} {
+		if err := beginDeviceFileTransfer(item.device, item.path, item.id, "download", deadline); err != nil {
+			t.Fatal(err)
+		}
+	}
+	completeDeviceFileTransfer("a", "download", map[string]interface{}{"targetPath": "/res/./file.bin"})
+	if err := beginDeviceFileTransfer("a", "res/other.bin", "blocked-a", "upload", deadline); err != errDeviceFileTransferBusy {
+		t.Fatalf("legacy completion released a sibling file: %v", err)
+	}
+	if err := beginDeviceFileTransfer("b", "res/file.bin", "blocked-b", "upload", deadline); err != errDeviceFileTransferBusy {
+		t.Fatalf("legacy completion released another device's file: %v", err)
+	}
+	finishDeviceFileTransfer("a-other")
+	if err := beginDeviceFileTransfer("a", "res/file.bin", "a-new", "download", deadline); err != nil {
+		t.Fatalf("device could not start a new transfer after becoming idle: %v", err)
+	}
+	completeDeviceFileTransfer("a", "download", map[string]interface{}{"requestId": "a-new"})
+	completeDeviceFileTransfer("b", "download", map[string]interface{}{"requestId": "b-file"})
+	deviceFileTransfers.Lock()
+	defer deviceFileTransfers.Unlock()
+	if len(deviceFileTransfers.byID) != 0 || len(deviceFileTransfers.byDevice) != 0 {
+		t.Fatal("completed transfers retained device reservations")
 	}
 }
 

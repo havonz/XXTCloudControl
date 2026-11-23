@@ -76,7 +76,7 @@ func resetTransferTokensForTest() {
 	transferTokens = make(map[string]*TransferToken)
 	transferTokensMu.Unlock()
 	deviceFileTransfers.Lock()
-	deviceFileTransfers.byPath = make(map[deviceFileTransferKey]*deviceFileTransfer)
+	deviceFileTransfers.byDevice = make(map[string]map[string]*deviceFileTransfer)
 	deviceFileTransfers.byID = make(map[string]*deviceFileTransfer)
 	deviceFileTransfers.Unlock()
 }

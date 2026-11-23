@@ -29,35 +29,48 @@ type deviceFileTransfer struct {
 // HTTP 下载结束不代表设备已经写完并校验文件，路径占用需保留到设备回执。
 var deviceFileTransfers = struct {
 	sync.Mutex
-	byPath map[deviceFileTransferKey]*deviceFileTransfer
-	byID   map[string]*deviceFileTransfer
+	byDevice map[string]map[string]*deviceFileTransfer
+	byID     map[string]*deviceFileTransfer
 }{
-	byPath: make(map[deviceFileTransferKey]*deviceFileTransfer),
-	byID:   make(map[string]*deviceFileTransfer),
+	byDevice: make(map[string]map[string]*deviceFileTransfer),
+	byID:     make(map[string]*deviceFileTransfer),
 }
 
 func beginDeviceFileTransfer(deviceID, targetPath, requestID, kind string, expiresAt time.Time) error {
 	key := deviceFileTransferKey{deviceID: deviceID, path: path.Clean(strings.TrimLeft(targetPath, "/"))}
 	deviceFileTransfers.Lock()
 	defer deviceFileTransfers.Unlock()
-	if previous := deviceFileTransfers.byPath[key]; previous != nil {
+	paths := deviceFileTransfers.byDevice[deviceID]
+	if previous := paths[key.path]; previous != nil {
 		if previous.expiresAt.IsZero() || time.Now().Before(previous.expiresAt) {
 			return errDeviceFileTransferBusy
 		}
 		delete(deviceFileTransfers.byID, previous.requestID)
 	}
+	if paths == nil {
+		paths = make(map[string]*deviceFileTransfer)
+		deviceFileTransfers.byDevice[deviceID] = paths
+	}
 	transfer := &deviceFileTransfer{key: key, requestID: requestID, kind: kind, expiresAt: expiresAt}
-	deviceFileTransfers.byPath[key] = transfer
+	paths[key.path] = transfer
 	deviceFileTransfers.byID[requestID] = transfer
 	return nil
+}
+
+func removeDeviceFileTransferLocked(transfer *deviceFileTransfer) {
+	paths := deviceFileTransfers.byDevice[transfer.key.deviceID]
+	delete(paths, transfer.key.path)
+	if len(paths) == 0 {
+		delete(deviceFileTransfers.byDevice, transfer.key.deviceID)
+	}
+	delete(deviceFileTransfers.byID, transfer.requestID)
 }
 
 func finishDeviceFileTransfer(requestID string) {
 	deviceFileTransfers.Lock()
 	defer deviceFileTransfers.Unlock()
 	if transfer := deviceFileTransfers.byID[requestID]; transfer != nil {
-		delete(deviceFileTransfers.byPath, transfer.key)
-		delete(deviceFileTransfers.byID, requestID)
+		removeDeviceFileTransferLocked(transfer)
 	}
 }
 
@@ -81,13 +94,12 @@ func completeDeviceFileTransfer(deviceID, kind string, body any) {
 	transfer := deviceFileTransfers.byID[requestID]
 	if requestID == "" && targetPath != "" {
 		// 旧客户端不回传请求 ID，同一路径只允许一个传输才能可靠对应完成消息。
-		transfer = deviceFileTransfers.byPath[deviceFileTransferKey{deviceID: deviceID, path: path.Clean(strings.TrimLeft(targetPath, "/"))}]
+		transfer = deviceFileTransfers.byDevice[deviceID][path.Clean(strings.TrimLeft(targetPath, "/"))]
 	}
 	if transfer == nil || transfer.key.deviceID != deviceID || transfer.kind != kind {
 		return
 	}
-	delete(deviceFileTransfers.byPath, transfer.key)
-	delete(deviceFileTransfers.byID, transfer.requestID)
+	removeDeviceFileTransferLocked(transfer)
 }
 
 func forwardDeviceFileMutation(controller, device *SafeConn, deviceID string, command Message, payload []byte) {
@@ -126,22 +138,18 @@ func forwardDeviceFileMutation(controller, device *SafeConn, deviceID string, co
 	createsDirectory := command.Type == "file/put" && body["directory"] == true
 	deviceFileTransfers.Lock()
 	now := time.Now()
-	for key, transfer := range deviceFileTransfers.byPath {
+	for transferPath, transfer := range deviceFileTransfers.byDevice[deviceID] {
 		if sendErr != nil {
 			break
 		}
-		if key.deviceID != deviceID {
-			continue
-		}
 		if !transfer.expiresAt.IsZero() && !now.Before(transfer.expiresAt) {
-			delete(deviceFileTransfers.byPath, key)
-			delete(deviceFileTransfers.byID, transfer.requestID)
+			removeDeviceFileTransferLocked(transfer)
 			continue
 		}
 		for _, target := range paths {
-			overlaps := target == key.path || key.path == "." || strings.HasPrefix(target, key.path+"/")
+			overlaps := target == transferPath || transferPath == "." || strings.HasPrefix(target, transferPath+"/")
 			// mkdir_p 不改动已有目录的内容，仍可为其它文件创建共用的父目录。
-			if !createsDirectory && (target == "." || strings.HasPrefix(key.path, target+"/")) {
+			if !createsDirectory && (target == "." || strings.HasPrefix(transferPath, target+"/")) {
 				overlaps = true
 			}
 			if overlaps {

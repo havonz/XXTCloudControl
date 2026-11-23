@@ -26,13 +26,14 @@ type websocketWrite struct {
 }
 
 type SafeConn struct {
-	conn             *websocket.Conn
-	mu               sync.Mutex
-	writeQueue       []websocketWrite
-	writeActive      bool
-	writeClosed      chan struct{}
-	writeErr         error
-	writeMessageHook func(messageType int, data []byte) error
+	conn              *websocket.Conn
+	mu                sync.Mutex
+	writeQueue        []websocketWrite
+	writeActive       bool
+	writeClosed       chan struct{}
+	writeErr          error
+	writeMessageHook  func(messageType int, data []byte) error
+	uiElementFeatures map[string]bool
 }
 
 func (sc *SafeConn) WriteMessage(messageType int, data []byte) error {

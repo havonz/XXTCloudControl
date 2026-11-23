@@ -49,6 +49,41 @@ func TestScriptsSendRejectsEmptyNonEmptyEditConfig(t *testing.T) {
 	}
 }
 
+func TestScriptConfigValidationKeepsDistinctOverridesAndDefaults(t *testing.T) {
+	dataDir := setupFileHandlersTestDataDir(t)
+	writeScriptMainJSONForValidationTest(t, dataDir, "demo", `{
+		"UI":[{"type":"Edit","caption":"mode","nonEmpty":true}],
+		"Config":{"mode":"global"}
+	}`)
+	scriptPath := filepath.Join(dataDir, "scripts", "demo")
+	shared := map[string]interface{}{"mode": "shared"}
+	other := map[string]interface{}{"mode": "other"}
+	index := map[string]map[string]interface{}{
+		"a": shared, "b": shared, "c": other,
+	}
+	devices := []string{"a", "b", "default-1", "default-2", "c"}
+	if err := validateScriptRequestConfig(scriptPath, devices, index); err != nil {
+		t.Fatal(err)
+	}
+	other["mode"] = ""
+	if err := validateScriptRequestConfig(scriptPath, devices, index); err == nil {
+		t.Fatal("shared configurations hid a different group's invalid override")
+	}
+	other["mode"] = "other"
+	shared["mode"] = ""
+	if err := validateScriptRequestConfig(scriptPath, devices, index); err == nil {
+		t.Fatal("a previous request's valid configuration bypassed revalidation")
+	}
+	shared["mode"] = "shared"
+	writeScriptMainJSONForValidationTest(t, dataDir, "demo", `{
+		"UI":[{"type":"Edit","caption":"mode","nonEmpty":true}],
+		"Config":{"mode":""}
+	}`)
+	if err := validateScriptRequestConfig(scriptPath, devices, index); err == nil {
+		t.Fatal("group overrides hid invalid defaults on ungrouped devices")
+	}
+}
+
 func TestScriptsSendPreservesConfigCaptionWhitespace(t *testing.T) {
 	for _, itemType := range []string{"Edit", "ComboBox"} {
 		for _, tc := range []struct {
