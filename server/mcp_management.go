@@ -116,36 +116,53 @@ func stageMCPSource(ctx context.Context, root *os.Root, name string) (dir string
 		if err != nil {
 			return err
 		}
-		out, err := os.OpenFile(dest, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+		out, err := os.OpenFile(dest, os.O_CREATE|os.O_EXCL|os.O_RDWR, 0600)
 		if err != nil {
 			return err
 		}
-		// 大文件分发本就需要摘要，随独立副本一起生成，避免复制后再读一遍。
-		hash := md5.New()
-		var writer io.Writer = out
-		if info.Size() >= scriptLargeFileThreshold {
-			writer = io.MultiWriter(out, hash)
-		}
-		n, copyErr := io.Copy(writer, in)
-		closeErr := out.Close()
-		if err := errors.Join(copyErr, closeErr); err != nil {
+		digest, copyErr := copyMCPFileSnapshot(in, out, info.Size())
+		if err := errors.Join(copyErr, out.Close()); err != nil {
 			return err
 		}
-		if n >= scriptLargeFileThreshold || n == 0 {
-			if n == 0 || info.Size() >= scriptLargeFileThreshold {
-				source.fileMD5[dest] = hex.EncodeToString(hash.Sum(nil))
-			} else {
-				// 源文件可能在复制期间长大，摘要仍须对应已固定的副本。
-				source.fileMD5[dest], err = calculateFileMD5(dest)
-				if err != nil {
-					return err
-				}
-			}
+		if digest != "" {
+			source.fileMD5[dest] = digest
 		}
 		return nil
 	})
 	ok = err == nil
 	return
+}
+
+func copyMCPFileSnapshot(in, out *os.File, size int64) (string, error) {
+	hash := md5.New()
+	var reader io.Reader = in
+	var writer io.Writer = out
+	if size >= scriptLargeFileThreshold {
+		cloned, err := tryCloneMCPFile(out, in)
+		if err != nil {
+			return "", err
+		}
+		if cloned {
+			// 克隆后从独立副本取摘要，原文件此时仍可能被修改。
+			reader, writer = out, hash
+		} else {
+			writer = io.MultiWriter(out, hash)
+		}
+	}
+	n, err := io.Copy(writer, reader)
+	if err != nil || (n > 0 && n < scriptLargeFileThreshold) {
+		return "", err
+	}
+	if size < scriptLargeFileThreshold && n >= scriptLargeFileThreshold {
+		// 原文件在复制中长大，只有这条路径需要回读刚写完的副本。
+		if _, err = out.Seek(0, io.SeekStart); err != nil {
+			return "", err
+		}
+		if _, err = io.Copy(hash, out); err != nil {
+			return "", err
+		}
+	}
+	return hex.EncodeToString(hash.Sum(nil)), nil
 }
 
 func writeManagedFile(ctx context.Context, root *os.Root, name string, source io.Reader, size int64) (int64, os.FileInfo, error) {
