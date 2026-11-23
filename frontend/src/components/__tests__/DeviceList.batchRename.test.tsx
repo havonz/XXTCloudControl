@@ -10,6 +10,16 @@ import type { Device } from '../../services/AuthService';
 import type { WebSocketService } from '../../services/WebSocketService';
 import type { BatchRenameModalProps } from '../BatchRenameModal';
 import DeviceList from '../DeviceList';
+import { resolveDeviceSystemMessage, resolveLocalDeviceMessage } from '../../utils/deviceMessage';
+
+vi.mock('../../utils/deviceMessage', async importOriginal => {
+  const actual = await importOriginal<typeof import('../../utils/deviceMessage')>();
+  return {
+    ...actual,
+    resolveDeviceSystemMessage: vi.fn(actual.resolveDeviceSystemMessage),
+    resolveLocalDeviceMessage: vi.fn(actual.resolveLocalDeviceMessage),
+  };
+});
 
 const batchRenameModalMock = vi.hoisted(() => ({
   props: null as BatchRenameModalProps | null,
@@ -215,6 +225,7 @@ describe('DeviceList 批量重命名集成', () => {
   });
 
   afterEach(() => {
+    vi.useRealTimers();
     vi.restoreAllMocks();
     document.body.innerHTML = '';
   });
@@ -316,5 +327,46 @@ describe('DeviceList 批量重命名集成', () => {
     expect(mounted.onDeviceSelect).not.toHaveBeenCalled();
     expect(document.body.textContent).toContain('已成功重命名 1 台，1 台失败');
     mounted.dispose();
+  });
+
+  it('提示只更新对应设备，相同提示续期后仍会清理并接受设备回报', async () => {
+    const alpha = device('udid-alpha', 'Alpha', '10.0.0.1');
+    alpha.system.message = 'backend original';
+    const bravo = device('udid-bravo', 'Bravo', '10.0.0.2');
+    const mounted = mountDeviceList({ devices: [alpha, bravo], selected: [alpha] });
+    await flushAsync();
+    vi.useFakeTimers();
+    try {
+      vi.mocked(resolveDeviceSystemMessage).mockClear();
+      vi.mocked(resolveLocalDeviceMessage).mockClear();
+      mounted.setDevices([alpha, bravo]);
+      expect(resolveDeviceSystemMessage).not.toHaveBeenCalled();
+
+      await batchRenameModalMock.props!.onSubmit([], [{ udid: alpha.udid, name: 'Alpha', error: 'rename unavailable' }]);
+      expect(resolveLocalDeviceMessage).toHaveBeenCalledTimes(1);
+      expect(resolveDeviceSystemMessage).not.toHaveBeenCalled();
+      expect(document.body.textContent).toContain('rename unavailable');
+
+      const firstParams = mounted.webSocketService.updateDeviceMessage.mock.calls.at(-1)![1].messageParams;
+      await batchRenameModalMock.props!.onSubmit([], [{ udid: alpha.udid, name: 'Alpha', error: 'updated error' }]);
+      expect(firstParams).toEqual({ msg: 'rename unavailable' });
+
+      vi.advanceTimersByTime(9000);
+      vi.mocked(resolveLocalDeviceMessage).mockClear();
+      await batchRenameModalMock.props!.onSubmit([], [{ udid: alpha.udid, name: 'Alpha', error: 'updated error' }]);
+      expect(resolveLocalDeviceMessage).not.toHaveBeenCalled();
+      vi.advanceTimersByTime(9999);
+      expect(document.body.textContent).toContain('updated error');
+      vi.advanceTimersByTime(1);
+      expect(document.body.textContent).not.toContain('updated error');
+      expect(document.body.textContent).toContain('backend original');
+
+      await batchRenameModalMock.props!.onSubmit([], [{ udid: alpha.udid, name: 'Alpha', error: 'rename unavailable' }]);
+      mounted.setDevices([{ ...alpha, system: { ...alpha.system, message: 'device finished' } }, bravo]);
+      expect(document.body.textContent).toContain('device finished');
+      expect(document.body.textContent).not.toContain('rename unavailable');
+    } finally {
+      mounted.dispose();
+    }
   });
 });

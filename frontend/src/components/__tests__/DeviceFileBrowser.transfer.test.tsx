@@ -54,6 +54,7 @@ describe('DeviceFileBrowser operation targets', () => {
   beforeEach(() => vi.clearAllMocks());
   afterEach(() => {
     dispose?.();
+    vi.useRealTimers();
     document.body.replaceChildren();
     vi.restoreAllMocks();
   });
@@ -141,6 +142,28 @@ describe('DeviceFileBrowser operation targets', () => {
     await vi.waitFor(() => expect(props.onUploadFile).toHaveBeenCalledOnce());
     expect(upload).toHaveBeenCalledWith('device-a', '/lua/scripts/left/same.bin', first);
     expect(props.onUploadFile).toHaveBeenCalledWith('device-a', '/lua/scripts/second.txt', second);
+  });
+
+  it('小文件拖拽上传收到全部完成回执后立即合并刷新', async () => {
+    const uploading = deferred<void>();
+    const upload = vi.fn(() => uploading.promise);
+    vi.mocked(scanEntries).mockResolvedValue([
+      { file: new File(['first'], 'first.txt'), relativePath: 'first.txt' },
+      { file: new File(['second'], 'second.txt'), relativePath: 'second.txt' },
+    ]);
+    const { props, host } = await mount([file('existing.txt')], { onUploadFile: upload });
+    vi.mocked(props.onListFiles).mockClear();
+    vi.useFakeTimers();
+    const event = new Event('drop', { bubbles: true, cancelable: true });
+    Object.defineProperty(event, 'dataTransfer', { value: { items: [] } });
+    host.querySelector('[class*="mainFileList"]')!.dispatchEvent(event);
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(upload).toHaveBeenCalledOnce();
+    expect(props.onListFiles).not.toHaveBeenCalled();
+    uploading.resolve();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(upload).toHaveBeenCalledTimes(2);
+    expect(props.onListFiles).toHaveBeenCalledExactlyOnceWith('device-a', '/lua/scripts');
   });
 
   it('批量删除确认期间切换设备不会删除新设备的选择项', async () => {

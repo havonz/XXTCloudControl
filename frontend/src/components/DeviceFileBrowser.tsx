@@ -286,8 +286,6 @@ export default function DeviceFileBrowser(props: DeviceFileBrowserProps) {
     const fullPath = directory === '/' ? `/${file.name}` : `${directory}/${file.name}`;
     if (!await dialog.confirm(t('files.delete_confirm', { name: file.name }))) return;
     deleteFile(deviceUdid, fullPath);
-    // 刷新文件列表
-    scheduleListRefresh(500, deviceUdid, directory);
   };
 
   const handleDownloadFile = async (file: FileItem) => {
@@ -347,9 +345,6 @@ export default function DeviceFileBrowser(props: DeviceFileBrowserProps) {
       : `${directory}/${newName.trim()}`;
 
     moveFile(deviceUdid, fromPath, toPath);
-
-    // 刷新文件列表
-    scheduleListRefresh(500, deviceUdid, directory);
   };
 
   // 编辑文件
@@ -410,9 +405,6 @@ export default function DeviceFileBrowser(props: DeviceFileBrowserProps) {
       : `${directory}/${folderName.trim()}`;
     
     createDirectory(deviceUdid, folderPath);
-
-    // 刷新当前目录
-    scheduleListRefresh(500, deviceUdid, directory);
   };
 
   const handleCreateFile = async () => {
@@ -485,6 +477,7 @@ export default function DeviceFileBrowser(props: DeviceFileBrowserProps) {
       } else {
         scannedFiles = Array.from(e.dataTransfer?.files || []).map(file => ({ file, relativePath: file.name }));
       }
+      let hasLargeFileTransfer = false;
       for (const { file, relativePath } of scannedFiles) {
         const fullPath = directory === '/'
           ? `/${relativePath}` 
@@ -492,13 +485,14 @@ export default function DeviceFileBrowser(props: DeviceFileBrowserProps) {
         
         // Use large file transfer for files > 128KB
         if (file.size > LARGE_FILE_THRESHOLD && uploadLargeFile) {
+          hasLargeFileTransfer = true;
           debugLog('transfer', `📤 Large file detected (${file.size} bytes), using HTTP transfer`);
           await uploadLargeFile(deviceUdid, fullPath, file);
         } else {
           await uploadFile(deviceUdid, fullPath, file);
         }
       }
-      if (scannedFiles.length > 0) scheduleListRefresh(2000, deviceUdid, directory);
+      if (scannedFiles.length > 0) scheduleListRefresh(hasLargeFileTransfer ? 2000 : 0, deviceUdid, directory);
     } catch (error) {
       toast.showError(t('files.upload_failed', { msg: error instanceof Error ? error.message : String(error) }));
     } finally {
@@ -577,9 +571,6 @@ export default function DeviceFileBrowser(props: DeviceFileBrowserProps) {
     if (cb.mode === 'cut') {
       setClipboard(null);
     }
-    
-    // 刷新文件列表
-    scheduleListRefresh(500 * cb.items.length);
   };
 
   // 检查是否可以粘贴
@@ -871,8 +862,6 @@ export default function DeviceFileBrowser(props: DeviceFileBrowserProps) {
                         items.forEach(name => remaining.delete(name));
                         setSelectedItems(remaining);
                       }
-                      // 刷新文件列表
-                      scheduleListRefresh(500, deviceUdid, directory);
                     }
                   }}
                 >

@@ -1,6 +1,6 @@
 import RuntimeSettingsModal from './RuntimeSettingsModal';
 import type { RuntimeTarget } from './RuntimeSettingsForm';
-import { Component, createSignal, For, Accessor, Show, createEffect, createMemo, JSX, onMount, onCleanup, lazy } from 'solid-js';
+import { Component, createSignal, For, Accessor, Show, createEffect, createMemo, JSX, onMount, onCleanup, lazy, untrack } from 'solid-js';
 import { AuthService, Device } from '../services/AuthService';
 import { WebSocketService } from '../services/WebSocketService';
 import { useDialog } from './DialogContext';
@@ -41,7 +41,7 @@ import {
 } from '../icons';
 import { Select, createListCollection } from '@ark-ui/solid';
 import { Portal } from 'solid-js/web';
-import { createStore } from 'solid-js/store';
+import { createStore, produce } from 'solid-js/store';
 import { useScriptConfigManager } from '../hooks/useScriptConfigManager';
 import ScriptConfigModal from './ScriptConfigModal';
 import { authFetch } from '../services/httpAuth';
@@ -245,34 +245,25 @@ const DeviceList: Component<DeviceListProps> = (props) => {
   });
   
   // Device messages: local immediate write, then backend message overwrites on arrival.
-  const [localDeviceMessages, setLocalDeviceMessages] = createSignal<Record<string, LocalDeviceMessage>>({}, { equals: false });
+  const [localDeviceMessages, setLocalDeviceMessages] = createStore<Record<string, LocalDeviceMessage | undefined>>({});
   const [lastLogs, setLastLogs] = createStore<Record<string, string>>({});
   const localMessageTimers = new Map<string, number>();
   const localMessageTTL = 10000;
   const setDeviceMessage = (udid: string, message: LocalDeviceMessage) => {
-    setLocalDeviceMessages((prev) => {
-      if (JSON.stringify(prev[udid]) === JSON.stringify(message)) {
-        return prev;
+    setLocalDeviceMessages(produce(messages => {
+      if (JSON.stringify(messages[udid]) !== JSON.stringify(message)) {
+        // 整条替换，避免合并时改到与设备状态共享的消息参数。
+        messages[udid] = message;
       }
-      return {
-        ...prev,
-        [udid]: message,
-      };
-    });
+    }));
     const timer = localMessageTimers.get(udid);
     if (timer) {
       clearTimeout(timer);
     }
     const nextTimer = window.setTimeout(() => {
-      setLocalDeviceMessages((prev) => {
-        if (prev[udid] !== message) {
-          return prev;
-        }
-        const next = { ...prev };
-        delete next[udid];
-        return next;
-      });
+      if (localMessageTimers.get(udid) !== nextTimer) return;
       localMessageTimers.delete(udid);
+      setLocalDeviceMessages(udid, undefined);
     }, localMessageTTL);
     localMessageTimers.set(udid, nextTimer);
 
@@ -283,7 +274,7 @@ const DeviceList: Component<DeviceListProps> = (props) => {
     });
   };
   const getDisplayMessage = (device: Device): string => {
-    const localMessage = localDeviceMessages()[device.udid];
+    const localMessage = localDeviceMessages[device.udid];
     return localMessage
       ? resolveLocalDeviceMessage(localMessage, t)
       : resolveDeviceSystemMessage(device.system, t);
@@ -579,13 +570,11 @@ const DeviceList: Component<DeviceListProps> = (props) => {
 
   createEffect(() => {
     const devices = props.devices;
-    setLocalDeviceMessages((prev) => {
-      if (Object.keys(prev).length === 0) {
-        return prev;
-      }
-      let next: Record<string, LocalDeviceMessage> | null = null;
+    // 仅设备回包触发覆盖判断，本地提示写入时还没有对应的新设备状态。
+    untrack(() => {
+      if (localMessageTimers.size === 0) return;
       for (const device of devices) {
-        const localMessage = prev[device.udid];
+        const localMessage = localDeviceMessages[device.udid];
         if (!localMessage) {
           continue;
         }
@@ -596,10 +585,7 @@ const DeviceList: Component<DeviceListProps> = (props) => {
           ? backendCode === localMessage.code && JSON.stringify(backendParams) === JSON.stringify(localMessage.params)
           : backendMessage === localMessage.fallback;
         if ((backendCode || backendMessage) && !matchesBackend) {
-          if (next === null) {
-            next = { ...prev };
-          }
-          delete next[device.udid];
+          setLocalDeviceMessages(device.udid, undefined);
           const timer = localMessageTimers.get(device.udid);
           if (timer) {
             clearTimeout(timer);
@@ -607,10 +593,6 @@ const DeviceList: Component<DeviceListProps> = (props) => {
           }
         }
       }
-      if (next === null) {
-        return prev;
-      }
-      return next;
     });
   });
 

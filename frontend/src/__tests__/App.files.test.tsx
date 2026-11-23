@@ -5,9 +5,9 @@ import App from '../App';
 import { I18nProvider, translate } from '../i18n';
 import { authFetch } from '../services/httpAuth';
 
-const feedback = vi.hoisted(() => ({ showError: vi.fn(), alert: vi.fn(async (_message: string) => {}) }));
+const feedback = vi.hoisted(() => ({ showError: vi.fn(), alert: vi.fn(async (_message: string) => {}), prompt: vi.fn(async () => '') }));
 vi.mock('../components/ToastContext', () => ({ useToast: () => ({ showError: feedback.showError, showSuccess: vi.fn(), showWarning: vi.fn() }) }));
-vi.mock('../components/DialogContext', () => ({ useDialog: () => ({ alert: feedback.alert, confirm: vi.fn(async () => false) }) }));
+vi.mock('../components/DialogContext', () => ({ useDialog: () => ({ alert: feedback.alert, prompt: feedback.prompt, confirm: vi.fn(async () => false) }) }));
 vi.mock('../components/ThemeContext', () => ({ useTheme: () => ({ themeMode: () => 'system', cycleTheme: vi.fn() }) }));
 vi.mock('../components/LoginForm', () => ({ default: (props: any) => <button data-testid="login" onClick={() => props.onLogin({ server: 'server-a', port: '46980', password: 'test-only' })}>Log in</button> }));
 vi.mock('../components/DeviceList', () => ({ default: (props: any) => <>
@@ -80,6 +80,7 @@ describe('App device file responses', () => {
 
   afterEach(() => {
     dispose?.();
+    vi.useRealTimers();
     document.body.replaceChildren();
     vi.restoreAllMocks();
     vi.unstubAllGlobals();
@@ -378,5 +379,80 @@ describe('App device file responses', () => {
       Socket.instances[0].receive({ type, udid: 'device-a', body: { path: '/res/busy.bin' }, error: 'file transfer already in progress', errorCode: 'error.transfer.file_busy' });
     }
     expect(feedback.showError).toHaveBeenCalledTimes(4);
+  });
+
+  it('复制等待实际回执，批量成功和失败回执合并刷新且不接受其它请求', async () => {
+    const host = await open();
+    reply(requests('file/list')[0], [file('first.txt'), file('second.txt')]);
+    await vi.waitFor(() => expect(host.textContent).toContain('first.txt'));
+    button('common.select_mode').click();
+    button('common.select_all').click();
+    button('common.copy').click();
+    button('files.files_root').click();
+    reply(requests('file/list')[1], []);
+    await vi.waitFor(() => expect(host.textContent).toContain(translate('en-US', 'files.empty')));
+
+    vi.useFakeTimers();
+    button('common.paste').click();
+    const copies = requests('file/copy');
+    expect(copies).toHaveLength(2);
+    Socket.instances[0].receive({ type: 'file/copy', requestId: copies[0].body.requestId, udid: 'device-b', body: copies[0].body.body });
+    Socket.instances[0].receive({ type: 'file/copy', requestId: 'another-controller', udid: 'device-a', body: copies[0].body.body });
+    await vi.advanceTimersByTimeAsync(11_000);
+    expect(requests('file/list')).toHaveLength(2);
+    expect(feedback.showError).not.toHaveBeenCalled();
+
+    reply(copies[0], copies[0].body.body);
+    reply(copies[1], copies[1].body.body, 'target exists');
+    await vi.advanceTimersByTimeAsync(100);
+    expect(requests('file/list')).toHaveLength(3);
+    expect(requests('file/list')[2].body.body.path).toBe('/res');
+    expect(feedback.showError).toHaveBeenCalledExactlyOnceWith('/res/second.txt: target exists');
+  });
+
+  it('创建多层文件夹的完成回执也会刷新当前父目录', async () => {
+    const host = await open();
+    reply(requests('file/list')[0], []);
+    await vi.waitFor(() => expect(host.textContent).toContain(translate('en-US', 'files.empty')));
+    feedback.prompt.mockResolvedValueOnce('parent/child');
+    vi.useFakeTimers();
+    button('common.new_folder').click();
+    await vi.advanceTimersByTimeAsync(0);
+    const put = requests('file/put')[0];
+    expect(put.body.body).toEqual({ path: '/lua/scripts/parent/child', directory: true });
+    expect(requests('file/list')).toHaveLength(1);
+    reply(put, { ...put.body.body });
+    await vi.advanceTimersByTimeAsync(100);
+    expect(requests('file/list')).toHaveLength(2);
+    expect(requests('file/list')[1].body.body.path).toBe('/lua/scripts');
+    expect(feedback.showError).not.toHaveBeenCalled();
+  });
+
+  it('文件操作回执及已安排的刷新不会干扰后来切换的目录和设备', async () => {
+    const host = await open();
+    reply(requests('file/list')[0], [file('first.txt'), file('second.txt')]);
+    await vi.waitFor(() => expect(host.textContent).toContain('first.txt'));
+    button('common.select_mode').click();
+    button('common.select_all').click();
+    button('common.cut').click();
+    button('files.files_root').click();
+    reply(requests('file/list')[1], []);
+    await vi.waitFor(() => expect(host.textContent).toContain(translate('en-US', 'files.empty')));
+
+    vi.useFakeTimers();
+    button('common.paste').click();
+    const moves = requests('file/move');
+    expect(moves).toHaveLength(2);
+    reply(moves[0], moves[0].body.body);
+    await vi.advanceTimersByTimeAsync(0);
+    button('files.logs_root').click();
+    await vi.advanceTimersByTimeAsync(100);
+    expect(requests('file/list')).toHaveLength(3);
+    document.querySelector<HTMLButtonElement>('[data-testid="open-b"]')!.click();
+    reply(moves[1], moves[1].body.body);
+    await vi.advanceTimersByTimeAsync(100);
+    expect(requests('file/list')).toHaveLength(4);
+    expect(requests('file/list')[3].body.devices).toEqual(['device-b']);
+    expect(requests('file/list')[3].body.body.path).toBe('/lua/scripts');
   });
 });
