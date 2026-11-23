@@ -27,6 +27,7 @@ type websocketWrite struct {
 
 type SafeConn struct {
 	conn              *websocket.Conn
+	deviceSession     uint64 // 首次登记时在全局 mu 下分配，此后随连接固定。
 	mu                sync.Mutex
 	writeQueue        []websocketWrite
 	writeActive       bool

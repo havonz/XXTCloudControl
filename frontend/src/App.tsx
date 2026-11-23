@@ -29,6 +29,7 @@ const GroupList = lazy(() => import('./components/GroupList'));
 const BindPage = lazy(() => import('./components/BindPage'));
 
 const VERSION_CACHE_KEY = 'xxt_server_version';
+const FILE_MUTATION_IDLE_TIMEOUT = 5 * 60_000;
 
 type UpdateBusyAction = '' | 'check' | 'download' | 'apply';
 
@@ -98,7 +99,8 @@ const App: Component = () => {
   const [fileBrowserDevice, setFileBrowserDevice] = createSignal<{udid: string, name: string} | null>(null);
   const [fileList, setFileList] = createSignal<DeviceFileEntry[]>([]);
   let fileListRequest = 0;
-  let fileBrowserPath = '/lua/scripts';
+  let fileBrowserDirectory: { path: string; connection?: symbol } | null = null;
+  let fileMutationRefreshTimer: ReturnType<typeof setTimeout> | undefined;
   const [isLoadingFiles, setIsLoadingFiles] = createSignal(false);
   
   // Mobile UI state
@@ -499,6 +501,7 @@ const App: Component = () => {
 
   onCleanup(() => {
     disposed = true;
+    clearTimeout(fileMutationRefreshTimer);
     document.removeEventListener('contextmenu', handleGlobalContextMenu);
     document.removeEventListener('keydown', handleGlobalKeyDown);
     document.removeEventListener('pointerdown', handleGlobalPointerDown, true);
@@ -525,13 +528,15 @@ const App: Component = () => {
       const actualPassword = credentials.password;
       
       // 创建 WebSocket 服务实例
-      wsService = new WebSocketService(wsUrl, actualPassword);
+      const connection = new WebSocketService(wsUrl, actualPassword);
+      wsService = connection;
       
       // 监听认证结果
       wsService.onAuthResult((success, error, failure) => {
         setIsConnecting(false);
         
         if (success) {
+          if (fileBrowserDirectory) fileBrowserDirectory.connection = undefined;
           // 先写入 AuthService，避免依赖 isAuthenticated 的 effect 先触发导致 HTTP 请求缺少签名
           authService.setAuthenticated(true, { ...credentials, password: actualPassword });
           setIsAuthenticated(true);
@@ -577,7 +582,16 @@ const App: Component = () => {
       
       // 监听设备列表更新
       wsService.onDeviceUpdate((deviceList) => {
+        if (disposed || wsService !== connection) return;
         setDevices(deviceList);
+        const browserUdid = fileBrowserDevice()?.udid;
+        if (fileBrowserDirectory && browserUdid && fileBrowserOpen()) {
+          const active = connection.getDeviceConnectionId(browserUdid);
+          if (active && active !== fileBrowserDirectory.connection) {
+            // 新连接可能使用另一工作目录，只重新读取当前视图。
+            void handleListFiles(browserUdid, fileBrowserDirectory.path);
+          }
+        }
         const currentSelected = selectedDevices();
         if (currentSelected.length > 0) {
           const deviceMap = new Map(deviceList.map(device => [device.udid, device]));
@@ -646,8 +660,8 @@ const App: Component = () => {
             
             // 只在上传到设备完成时刷新文件列表（设备文件有变化）
             // 下载时不需要刷新（设备文件没有变化）
-            if (message.type === 'transfer/fetch/complete' && fileBrowserOpen() && fileBrowserDevice()?.udid === message.udid) {
-              handleListFiles(message.udid, fileBrowserPath);
+            if (message.type === 'transfer/fetch/complete' && fileBrowserDirectory && fileBrowserOpen() && fileBrowserDevice()?.udid === message.udid) {
+              handleListFiles(message.udid, fileBrowserDirectory.path);
             }
           }
         }
@@ -813,7 +827,7 @@ const App: Component = () => {
 
   const handleOpenFileBrowser = (deviceUdid: string, deviceName: string) => {
     fileListRequest++;
-    fileBrowserPath = '/lua/scripts';
+    fileBrowserDirectory = null;
     setFileList([]);
     setIsLoadingFiles(false);
     setFileBrowserDevice({ udid: deviceUdid, name: deviceName });
@@ -822,22 +836,27 @@ const App: Component = () => {
 
   const handleCloseFileBrowser = () => {
     fileListRequest++;
+    fileBrowserDirectory = null;
     setFileBrowserOpen(false);
     setFileBrowserDevice(null);
     setFileList([]);
     setIsLoadingFiles(false);
   };
 
-  const handleListFiles = async (deviceUdid: string, path: string) => {
+  const handleListFiles = async (deviceUdid: string, path: string, keepContents = false) => {
+    clearTimeout(fileMutationRefreshTimer);
+    fileMutationRefreshTimer = undefined;
     const connection = wsService;
     const request = ++fileListRequest;
-    fileBrowserPath = path;
-    setFileList([]);
+    const deviceConnection = connection?.getDeviceConnectionId(deviceUdid);
+    fileBrowserDirectory = { path, connection: deviceConnection };
+    if (!keepContents) setFileList([]);
     setIsLoadingFiles(true);
     const isCurrentRequest = () => !disposed && wsService === connection && request === fileListRequest
       && fileBrowserOpen() && fileBrowserDevice()?.udid === deviceUdid;
     try {
-      if (!connection) throw new Error(t('websocket.not_connected'));
+      if (!connection || connection.getConnectionStatus() !== 'connected') throw new Error(t('websocket.not_connected'));
+      if (!deviceConnection) throw new Error(t('error.device.offline'));
       const files = await connection.listFilesAsync(deviceUdid, path);
       // 后台扫描和旧目录请求只交付自己的调用方，不能更新当前浏览视图。
       if (isCurrentRequest()) setFileList(files);
@@ -864,38 +883,46 @@ const App: Component = () => {
       toast.showError(t('websocket.not_connected'));
       return;
     }
-    if (!connection.getDevices().some(device => device.udid === deviceUdid)) {
+    const deviceConnection = connection.getDeviceConnectionId(deviceUdid);
+    if (!deviceConnection) {
       toast.showError(t('error.device.offline'));
       return;
     }
-    let deviceDisconnected = false;
-    // 即使设备逐个缓慢回复，也等整批处理结束再读取目录。
+    let interruption: string | undefined;
+    const batch = new AbortController();
+    // 设备逐项执行已入队的操作，五分钟从本批最后一次有效回执起算。
+    const expire = () => batch.abort();
+    let idleTimer = setTimeout(expire, FILE_MUTATION_IDLE_TIMEOUT);
     await Promise.all(operations.map(async ({ type, body }) => {
       try {
-        // 目录复制、移动可能耗时较长，不能使用短控制命令的十秒等待窗口。
-        const response = await connection.sendCommandAsync([deviceUdid], type, body, 300_000);
+        const response = await connection.sendCommandAsync([deviceUdid], type, body, batch.signal);
+        clearTimeout(idleTimer);
+        idleTimer = setTimeout(expire, FILE_MUTATION_IDLE_TIMEOUT);
         if (response.error) {
           throw new Error(localizeApiError(response, t, t('common.failed')).message);
         }
       } catch (error) {
         if (error instanceof DeviceDisconnectedError) {
-          deviceDisconnected = true;
+          interruption = error.message;
+        } else if (batch.signal.aborted || connection.getConnectionStatus() !== 'connected') {
+          interruption = t('websocket.operation_unconfirmed');
         } else if (!disposed && wsService === connection) {
           const path = 'path' in body ? body.path : body.to;
           toast.showError(`${path}: ${error instanceof Error ? error.message : String(error)}`);
         }
       }
     }));
-    if (deviceDisconnected) {
+    clearTimeout(idleTimer);
+    if (interruption) {
       if (!disposed && wsService === connection) {
-        toast.showError(t('websocket.device_disconnected'));
+        toast.showError(interruption);
       }
-      return;
+      if (!batch.signal.aborted) return;
     }
 
-    if (disposed || wsService !== connection || connection.getConnectionStatus() !== 'connected'
+    if (disposed || wsService !== connection || !fileBrowserDirectory
       || !fileBrowserOpen() || fileBrowserDevice()?.udid !== deviceUdid) return;
-    const directory = fileBrowserPath;
+    const directory = fileBrowserDirectory.path;
     if (!operations.some(({ body }) => {
       const paths = 'path' in body ? [body.path] : [body.from, body.to];
       return paths.some(path => {
@@ -906,27 +933,46 @@ const App: Component = () => {
       });
     })) return;
 
-    void handleListFiles(deviceUdid, directory);
+    if (fileMutationRefreshTimer === undefined) {
+      const request = fileListRequest;
+      fileMutationRefreshTimer = setTimeout(() => {
+        fileMutationRefreshTimer = undefined;
+        if (!disposed && wsService === connection && connection.getDeviceConnectionId(deviceUdid) === deviceConnection
+          && request === fileListRequest && fileBrowserOpen() && fileBrowserDevice()?.udid === deviceUdid) {
+          void handleListFiles(deviceUdid, directory, true);
+        }
+      }, 50);
+    }
   };
 
-  const handleUploadSingleFile = async (deviceUdid: string, path: string, file: File) => {
+  const handleUploadSingleFile = async (deviceUdid: string, path: string, file: File, openedOn?: symbol) => {
     const connection = wsService;
-    if (!connection) throw new Error(t('websocket.not_connected'));
+    if (!connection || connection.getConnectionStatus() !== 'connected') throw new Error(t('websocket.not_connected'));
+    const target = openedOn ?? connection.getDeviceConnectionId(deviceUdid);
+    if (!target) throw new Error(t('error.device.offline'));
     const base64Data = await fileToBase64(file);
-    if (disposed || wsService !== connection) throw new Error(t('websocket.not_connected'));
+    if (disposed || wsService !== connection || connection.getConnectionStatus() !== 'connected') {
+      throw new Error(t('websocket.not_connected'));
+    }
+    const current = connection.getDeviceConnectionId(deviceUdid);
+    if (!current) throw new Error(t('error.device.offline'));
+    if (current !== target) throw new Error(t('files.connection_changed'));
     await connection.putFileAsync(deviceUdid, path, base64Data);
   };
 
-  const handleReadFile = async (deviceUdid: string, path: string): Promise<string> => {
+  const handleReadFile = async (deviceUdid: string, path: string) => {
     const connection = wsService;
-    if (!connection) throw new Error(t('websocket.not_connected'));
+    if (!connection || connection.getConnectionStatus() !== 'connected') throw new Error(t('websocket.not_connected'));
+    const openedOn = connection.getDeviceConnectionId(deviceUdid);
+    if (!openedOn) throw new Error(t('error.device.offline'));
     const encoded = await connection.getFileAsync(deviceUdid, path);
-    const contents = atob(encoded);
+    let content = atob(encoded);
     try {
-      return decodeURIComponent(escape(contents));
+      content = decodeURIComponent(escape(content));
     } catch {
-      return contents;
+      // 无法按 UTF-8 解码时，编辑器沿用读到的原始字节。
     }
+    return { content, save: (file: File) => handleUploadSingleFile(deviceUdid, path, file, openedOn) };
   };
 
   // Large file upload handler (for files > 128KB)

@@ -56,7 +56,7 @@ export interface DeviceFileBrowserProps {
   onDownloadLargeFile?: (deviceUdid: string, path: string, fileName: string) => Promise<void>; // For files > 128KB  
   onMoveFile: (deviceUdid: string, fromPath: string, toPath: string) => void;
   onMutateFiles: (deviceUdid: string, operations: DeviceFileMutation[]) => void;
-  onReadFile: (deviceUdid: string, path: string) => Promise<string>;
+  onReadFile: (deviceUdid: string, path: string) => Promise<{ content: string; save: (file: File) => Promise<void> }>;
   onSelectScript: (deviceUdid: string, scriptName: string) => void;
   selectedScript: string | null | undefined;
   files: FileItem[];
@@ -93,7 +93,7 @@ export default function DeviceFileBrowser(props: DeviceFileBrowserProps) {
   const [editorContent, setEditorContent] = createSignal('');
   const [editorSaving, setEditorSaving] = createSignal(false);
   const [editorLoading, setEditorLoading] = createSignal(false);
-  let editorRequest: { deviceUdid: string; path: string; directory: string } | null = null;
+  let editorRequest: { deviceUdid: string; directory: string; save?: (file: File) => Promise<void> } | null = null;
 
   const closeEditor = () => {
     editorRequest = null;
@@ -352,7 +352,7 @@ export default function DeviceFileBrowser(props: DeviceFileBrowserProps) {
     const fullPath = currentPath() === '/' 
       ? `/${file.name}` 
       : `${currentPath()}/${file.name}`;
-    const request = { deviceUdid: props.deviceUdid, path: fullPath, directory: currentPath() };
+    const request = { deviceUdid: props.deviceUdid, directory: currentPath() };
     const readFile = props.onReadFile;
     closeEditor();
     editorRequest = request;
@@ -361,9 +361,12 @@ export default function DeviceFileBrowser(props: DeviceFileBrowserProps) {
     setEditorLoading(true);
     setShowEditorModal(true);
     try {
-      const content = await readFile(request.deviceUdid, request.path);
+      const opened = await readFile(request.deviceUdid, fullPath);
       // 同一文件也可能被关闭后重新打开，路径相等不足以认定回包仍属于当前编辑器。
-      if (editorRequest === request) setEditorContent(content);
+      if (editorRequest === request) {
+        editorRequest.save = opened.save;
+        setEditorContent(opened.content);
+      }
     } catch (error) {
       if (editorRequest !== request) return;
       closeEditor();
@@ -376,12 +379,12 @@ export default function DeviceFileBrowser(props: DeviceFileBrowserProps) {
   // 保存文件
   const handleSaveFile = async () => {
     const request = editorRequest;
-    if (!request || editorLoading() || editorSaving()) return;
+    if (!request?.save || editorLoading() || editorSaving()) return;
 
     setEditorSaving(true);
     const file = new File([editorContent()], editorFileName(), { type: 'text/plain' });
     try {
-      await props.onUploadFile(request.deviceUdid, request.path, file);
+      await request.save(file);
       scheduleListRefresh(0, request.deviceUdid, request.directory);
       if (editorRequest === request) closeEditor();
     } catch (error) {

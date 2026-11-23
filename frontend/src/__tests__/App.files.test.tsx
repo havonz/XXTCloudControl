@@ -22,6 +22,7 @@ class Socket {
   static CONNECTING = 0;
   static CLOSED = 3;
   static instances: Socket[] = [];
+  static deviceSession?: number;
   readyState = Socket.CONNECTING;
   onopen?: () => void;
   onmessage?: (event: { data: string }) => void;
@@ -37,7 +38,7 @@ class Socket {
     const message = JSON.parse(data);
     this.sent.push(message);
     if (message.type === 'control/devices') queueMicrotask(() => this.receive({ type: 'control/devices', body: {
-      'device-a': { system: { name: 'Device A' } }, 'device-b': { system: { name: 'Device B' } },
+      'device-a': { system: { name: 'Device A' }, deviceSession: Socket.deviceSession }, 'device-b': { system: { name: 'Device B' } },
     } }));
   }
 
@@ -95,7 +96,8 @@ describe('App device file responses', () => {
     Socket.instances[0].receive({ type: request.body.type, requestId: request.body.requestId, udid: request.body.devices[0], body, error });
   }
 
-  async function open() {
+  async function open(deviceSession?: number) {
+    Socket.deviceSession = deviceSession;
     const host = document.createElement('div');
     document.body.append(host);
     dispose = render(() => <I18nProvider defaultLocale="en-US"><App /></I18nProvider>, host);
@@ -381,8 +383,8 @@ describe('App device file responses', () => {
     expect(feedback.showError).toHaveBeenCalledTimes(4);
   });
 
-  it('整批复制等待间隔较长的成功和失败回执，只刷新一次且不接受其它请求', async () => {
-    const host = await open();
+  async function startTwoFileCopy(deviceSession?: number) {
+    const host = await open(deviceSession);
     reply(requests('file/list')[0], [file('first.txt'), file('second.txt')]);
     await vi.waitFor(() => expect(host.textContent).toContain('first.txt'));
     button('common.select_mode').click();
@@ -396,15 +398,21 @@ describe('App device file responses', () => {
     button('common.paste').click();
     const copies = requests('file/copy');
     expect(copies).toHaveLength(2);
+    return { host, copies };
+  }
+
+  it('整批复制等待间隔较长的成功和失败回执，只刷新一次且不接受其它请求', async () => {
+    const { copies } = await startTwoFileCopy();
     Socket.instances[0].receive({ type: 'file/copy', requestId: copies[0].body.requestId, udid: 'device-b', body: copies[0].body.body });
     Socket.instances[0].receive({ type: 'file/copy', requestId: 'another-controller', udid: 'device-a', body: copies[0].body.body });
-    await vi.advanceTimersByTimeAsync(11_000);
+    await vi.advanceTimersByTimeAsync(240_000);
     expect(requests('file/list')).toHaveLength(2);
     expect(feedback.showError).not.toHaveBeenCalled();
 
     reply(copies[0], copies[0].body.body);
-    await vi.advanceTimersByTimeAsync(100);
+    await vi.advanceTimersByTimeAsync(120_000);
     expect(requests('file/list')).toHaveLength(2);
+    expect(feedback.showError).not.toHaveBeenCalled();
     reply(copies[1], copies[1].body.body, 'target exists');
     await vi.advanceTimersByTimeAsync(100);
     expect(requests('file/list')).toHaveLength(3);
@@ -412,7 +420,7 @@ describe('App device file responses', () => {
     expect(feedback.showError).toHaveBeenCalledExactlyOnceWith('/res/second.txt: target exists');
   });
 
-  it('创建多层文件夹的完成回执也会刷新当前父目录', async () => {
+  it('连续创建目录的回执合并刷新同一父目录，包括嵌套路径', async () => {
     const host = await open();
     reply(requests('file/list')[0], []);
     await vi.waitFor(() => expect(host.textContent).toContain(translate('en-US', 'files.empty')));
@@ -422,8 +430,14 @@ describe('App device file responses', () => {
     await vi.advanceTimersByTimeAsync(0);
     const put = requests('file/put')[0];
     expect(put.body.body).toEqual({ path: '/lua/scripts/parent/child', directory: true });
+    feedback.prompt.mockResolvedValueOnce('another/child');
+    button('common.new_folder').click();
+    await vi.advanceTimersByTimeAsync(0);
+    const second = requests('file/put')[1];
     expect(requests('file/list')).toHaveLength(1);
     reply(put, { ...put.body.body });
+    await vi.advanceTimersByTimeAsync(10);
+    reply(second, second.body.body);
     await vi.advanceTimersByTimeAsync(100);
     expect(requests('file/list')).toHaveLength(2);
     expect(requests('file/list')[1].body.body.path).toBe('/lua/scripts');
@@ -458,20 +472,89 @@ describe('App device file responses', () => {
     expect(requests('file/list')[3].body.body.path).toBe('/lua/scripts');
   });
 
-  it('设备离线立即结束整批等待，只提示一次且不刷新或重发文件操作', async () => {
+  it('其它批次的回执不延长失去响应的操作，超时只重新读取目录', async () => {
     const host = await open();
-    reply(requests('file/list')[0], [file('first.txt'), file('second.txt')]);
-    await vi.waitFor(() => expect(host.textContent).toContain('first.txt'));
-    button('common.select_mode').click();
-    button('common.select_all').click();
-    button('common.copy').click();
-    button('files.files_root').click();
-    reply(requests('file/list')[1], []);
+    reply(requests('file/list')[0], []);
     await vi.waitFor(() => expect(host.textContent).toContain(translate('en-US', 'files.empty')));
-
     vi.useFakeTimers();
-    button('common.paste').click();
+    feedback.prompt.mockResolvedValueOnce('first');
+    button('common.new_folder').click();
+    await vi.advanceTimersByTimeAsync(240_000);
+    feedback.prompt.mockResolvedValueOnce('second');
+    button('common.new_folder').click();
+    await vi.advanceTimersByTimeAsync(0);
+    const second = requests('file/put')[1];
+    reply(second, second.body.body);
+    await vi.advanceTimersByTimeAsync(50);
+    reply(requests('file/list')[1], [file('second', 'dir')]);
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(feedback.showError).toHaveBeenCalledExactlyOnceWith(translate('en-US', 'websocket.operation_unconfirmed'));
+    expect(requests('file/put')).toHaveLength(2);
+    expect(requests('file/list')).toHaveLength(3);
+  });
+
+  it('目录即将刷新时设备离线，重新上线后只读一次目录', async () => {
+    const host = await open(41);
+    reply(requests('file/list')[0], []);
+    await vi.waitFor(() => expect(host.textContent).toContain(translate('en-US', 'files.empty')));
+    vi.useFakeTimers();
+    feedback.prompt.mockResolvedValueOnce('folder');
+    button('common.new_folder').click();
+    await vi.advanceTimersByTimeAsync(0);
+    const put = requests('file/put')[0];
+    reply(put, put.body.body);
+    await vi.advanceTimersByTimeAsync(5);
+    const socket = Socket.instances[0];
+    socket.receive({ type: 'device/disconnect', body: 'device-a', deviceSession: 41 });
+    await vi.advanceTimersByTimeAsync(10_100);
+    expect(requests('file/list')).toHaveLength(1);
+    expect(feedback.showError).not.toHaveBeenCalled();
+    socket.receive({ type: 'app/state', body: { system: { udid: 'device-a' }, deviceSession: 42 } });
+    await vi.advanceTimersByTimeAsync(100);
+    expect(requests('file/list')).toHaveLength(2);
+    expect(requests('file/list')[1].body.deviceSessions).toEqual({ 'device-a': 42 });
+    expect(requests('file/put')).toHaveLength(1);
+  });
+
+  it.each([41, undefined])('已打开的草稿在离线及换连接后仍可复制，保存不会写到新连接（%s）', async session => {
+    const host = await open(session);
+    reply(requests('file/list')[0], [file('draft.txt')]);
+    await contextAction('draft.txt', 'common.edit');
+    reply(requests('file/get')[0], btoa('old contents'));
+    await vi.waitFor(() => expect(host.querySelector('textarea')?.value).toBe('old contents'));
+    const editor = host.querySelector('textarea')!;
+    editor.value = 'my draft';
+    editor.dispatchEvent(new Event('input', { bubbles: true }));
+    const socket = Socket.instances[0];
+    socket.receive({ type: 'device/disconnect', body: 'device-a', deviceSession: session });
+    button('common.save').click();
+    await vi.waitFor(() => expect(feedback.showError).toHaveBeenCalledWith(expect.stringContaining(translate('en-US', 'error.device.offline'))));
+    socket.receive({ type: 'app/state', body: { system: { udid: 'device-a' }, deviceSession: session && session + 1 } });
+    await vi.waitFor(() => expect(requests('file/list')).toHaveLength(2));
+    reply(requests('file/list')[1], [file('draft.txt')]);
+    button('common.save').click();
+    await vi.waitFor(() => expect(feedback.showError).toHaveBeenCalledWith(expect.stringContaining(translate('en-US', 'files.connection_changed'))));
+    expect(requests('file/put')).toHaveLength(0);
+    expect(host.querySelector('textarea')?.value).toBe('my draft');
+  });
+
+  it('批量复制已部分成功时新连接接替旧连接，读取新目录且不重发', async () => {
+    const { host, copies } = await startTwoFileCopy(41);
+    reply(copies[0], copies[0].body.body);
+    Socket.instances[0].receive({ type: 'app/state', body: { system: { udid: 'device-a' }, deviceSession: 42 } });
+    await vi.advanceTimersByTimeAsync(100);
+    const lists = requests('file/list');
+    expect(lists).toHaveLength(3);
+    expect(lists[2].body).toMatchObject({ deviceSessions: { 'device-a': 42 }, body: { path: '/res' } });
+    reply(lists[2], [file('first.txt')]);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(host.querySelector('[class*="mainFileList"]')?.textContent).toContain('first.txt');
+    expect(feedback.showError).toHaveBeenCalledExactlyOnceWith(translate('en-US', 'websocket.operation_unconfirmed'));
     expect(requests('file/copy')).toHaveLength(2);
+  });
+
+  it('设备离线立即结束整批等待，只提示一次且不刷新或重发文件操作', async () => {
+    await startTwoFileCopy();
     Socket.instances[0].receive({ type: 'device/disconnect', body: 'device-a' });
     await vi.advanceTimersByTimeAsync(100);
     expect(feedback.showError).toHaveBeenCalledExactlyOnceWith(translate('en-US', 'websocket.device_disconnected'));

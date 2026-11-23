@@ -25,6 +25,7 @@ export interface ScriptStartState {
 
 export interface Device {
   udid: string;
+  deviceSession?: number;
   system?: any;
   scriptStart?: ScriptStartState;
   [key: string]: any;
@@ -44,8 +45,8 @@ export type DeviceFileMutation =
   | { type: 'file/move' | 'file/copy'; body: { from: string; to: string } };
 
 export class DeviceDisconnectedError extends Error {
-  constructor(readonly deviceUdid: string) {
-    super(serviceText('websocket.device_disconnected'));
+  constructor(readonly deviceUdid: string, messageKey = 'websocket.device_disconnected') {
+    super(serviceText(messageKey));
     this.name = 'DeviceDisconnectedError';
   }
 }
@@ -88,9 +89,9 @@ function serviceText(key: string, vars?: Record<string, unknown>): string {
 interface PendingRequest<T = any> {
   resolve: (value: T) => void;
   reject: (reason?: any) => void;
-  timeout: ReturnType<typeof setTimeout>;
+  stopWaiting: () => void;
   type: string; // The expected response type
-  deviceUdids: Set<string>;
+  deviceSessions: Map<string, number | undefined>;
 }
 
 interface SendAuthenticatedMessageOptions {
@@ -129,6 +130,9 @@ export class WebSocketService {
   
   private devices: Device[] = [];
   private deviceIndexByUdid: Map<string, number> = new Map();
+  private deviceConnectionIds = new Map<string, symbol>();
+  private serverInstance?: string;
+  private initialDeviceChanges = new Map<string, { session?: number; state?: Record<string, any> }>();
   private logWatchersByUdid: Map<string, Set<DeviceLogWatcher>> = new Map();
   private lastLogCallbacks: LastLogUpdateCallback[] = [];
   private scriptStartStatesByUdid: Map<string, ScriptStartState> = new Map();
@@ -266,6 +270,8 @@ export class WebSocketService {
     this.notifyStatusChange('disconnected');
     this.devices = [];
     this.deviceIndexByUdid.clear();
+    this.deviceConnectionIds.clear();
+    this.initialDeviceChanges.clear();
     this.clearDeviceUpdateTimer();
     this.notifyDeviceUpdate([]);
   }
@@ -276,6 +282,7 @@ export class WebSocketService {
 
     this.isAuthenticating = true;
     this.hasReceivedDeviceList = false;
+    this.initialDeviceChanges.clear();
     this.clearAuthTimeout();
 
     // 认证结果只以本次连接的设备列表响应为准，避免旧计时器影响新连接。
@@ -305,10 +312,38 @@ export class WebSocketService {
 
   private rejectPendingRequests(reason: Error): void {
     for (const [, pending] of this.pendingRequestsById) {
-      clearTimeout(pending.timeout);
+      pending.stopWaiting();
       pending.reject(reason);
     }
     this.pendingRequestsById.clear();
+  }
+
+  private endDeviceRequests(udid: string, session: number | undefined, messageKey: string, requestId?: string): void {
+    let error: DeviceDisconnectedError | undefined;
+    const requests = requestId
+      ? [[requestId, this.pendingRequestsById.get(requestId)] as const]
+      : this.pendingRequestsById;
+    for (const [id, pending] of requests) {
+      if (!pending || !pending.deviceSessions.has(udid)) continue;
+      if (session !== undefined && pending.deviceSessions.get(udid) !== session) continue;
+      pending.deviceSessions.delete(udid);
+      if (pending.deviceSessions.size > 0) continue;
+      this.pendingRequestsById.delete(id);
+      pending.stopWaiting();
+      error ??= new DeviceDisconnectedError(udid, messageKey);
+      pending.reject(error);
+    }
+  }
+
+  private bufferInitialDeviceChange(udid: string, session?: number, state?: Record<string, any>): boolean {
+    if (!this.isAuthenticating) return false;
+    const previous = this.initialDeviceChanges.get(udid);
+    // 同一连接的离线通知是最终状态。旧服务端没有编号时按收到的顺序处理。
+    if (session === undefined || previous?.session === undefined || session > previous.session
+      || (session === previous.session && previous.state !== undefined)) {
+      this.initialDeviceChanges.set(udid, { session, state });
+    }
+    return true;
   }
 
   send(message: string | object): boolean {
@@ -438,25 +473,36 @@ export class WebSocketService {
    * @param deviceUdids 目标设备列表
    * @param commandType 命令类型，如 'file/list', 'script/run' 等
    * @param body 命令参数
-   * @param timeoutMs 超时时间（毫秒），默认 10000
+   * @param deadline 超时毫秒数，或由整批命令共用的等待信号
    * @returns Promise 解析为响应消息
    */
   async sendCommandAsync(
     deviceUdids: string[],
     commandType: string,
     body?: any,
-    timeoutMs: number = 10000
+    deadline: number | AbortSignal = 10000
   ): Promise<any> {
     if (!this.ws || this.ws.readyState !== WebSocket.OPEN || !this.password) {
       throw new Error(serviceText('websocket.not_connected'));
     }
 
     return new Promise((resolve, reject) => {
+      const deviceSessions = new Map<string, number | undefined>();
+      let pinned: Record<string, number> | undefined;
+      for (const udid of deviceUdids) {
+        const session = this.devices[this.getDeviceIndex(udid)]?.deviceSession;
+        deviceSessions.set(udid, session);
+        if (session !== undefined) {
+          pinned ??= Object.create(null) as Record<string, number>;
+          pinned[udid] = session;
+        }
+      }
       const message = AuthService.getInstance().createControlMessage(
         this.password,
         'control/command',
         {
           devices: deviceUdids,
+          deviceSessions: pinned,
           type: commandType,
           body: body
         }
@@ -468,24 +514,35 @@ export class WebSocketService {
         return;
       }
 
-      // 设置超时
-      const timeout = setTimeout(() => {
+      const expire = () => {
         this.pendingRequestsById.delete(requestId);
-        reject(new Error(serviceText('websocket.command_timeout', { command: commandType })));
-      }, timeoutMs);
+        reject(typeof deadline === 'number' ? new Error(serviceText('websocket.command_timeout', { command: commandType })) : deadline.reason);
+      };
+      let stopWaiting: () => void;
+      if (typeof deadline === 'number') {
+        const timer = setTimeout(expire, deadline);
+        stopWaiting = () => clearTimeout(timer);
+      } else {
+        if (deadline.aborted) {
+          expire();
+          return;
+        }
+        deadline.addEventListener('abort', expire, { once: true });
+        stopWaiting = () => deadline.removeEventListener('abort', expire);
+      }
 
       // 注册 pending request
       this.pendingRequestsById.set(requestId, {
         resolve,
         reject,
-        timeout,
+        stopWaiting,
         type: commandType,
-        deviceUdids: new Set(deviceUdids),
+        deviceSessions,
       });
 
       // 发送消息
       if (!this.send(message)) {
-        clearTimeout(timeout);
+        stopWaiting();
         this.pendingRequestsById.delete(requestId);
         reject(new Error(serviceText('websocket.send_failed')));
       }
@@ -748,14 +805,31 @@ export class WebSocketService {
   }
 
   private handleMessage(message: any): void {
+    if (message.type === 'device/disconnect' || message.type === 'device/request-ended') {
+      // 旧服务端转发的设备回包带发送者 udid，真正的连接通知只有服务端能生成。
+      if (message.udid !== undefined || typeof message.body !== 'string') return;
+      const udid = message.body;
+      if (message.type === 'device/request-ended') {
+        if (message.requestId && message.deviceSession) {
+          this.endDeviceRequests(udid, message.deviceSession, 'websocket.operation_unconfirmed', message.requestId);
+        }
+      } else {
+        this.endDeviceRequests(udid, message.deviceSession, 'websocket.device_disconnected');
+        if (!this.bufferInitialDeviceChange(udid, message.deviceSession)
+          && (!message.deviceSession || this.devices[this.getDeviceIndex(udid)]?.deviceSession === message.deviceSession)) {
+          this.removeDevice(udid);
+        }
+      }
+      return;
+    }
     let responseHandled = false;
     // 首先检查是否有匹配的 pending request（基于 requestId）
     if (message.requestId) {
       const pending = this.pendingRequestsById.get(message.requestId);
-      if (pending && message.type === pending.type && pending.deviceUdids.has(message.udid)) {
+      if (pending && message.type === pending.type && pending.deviceSessions.has(message.udid)) {
         responseHandled = true;
         // 清除超时
-        clearTimeout(pending.timeout);
+        pending.stopWaiting();
         this.pendingRequestsById.delete(message.requestId);
         // 解析 Promise
         pending.resolve(message);
@@ -763,20 +837,6 @@ export class WebSocketService {
       }
     }
     
-    // 处理设备断开连接消息
-    if (message.type === 'device/disconnect' && message.body) {
-      const udid = message.body;
-      for (const [requestId, pending] of this.pendingRequestsById) {
-        // 多设备请求仍可由其它在线目标回复，只有最后一个目标离线才结束等待。
-        if (!pending.deviceUdids.delete(udid) || pending.deviceUdids.size > 0) continue;
-        clearTimeout(pending.timeout);
-        this.pendingRequestsById.delete(requestId);
-        pending.reject(new DeviceDisconnectedError(udid));
-      }
-      this.removeDevice(udid);
-      return;
-    }
-
     if (message.type === 'script/start/state' && message.body?.udid) {
       this.updateScriptStartState(message.body.udid, message.body);
       this.notifyMessage(message, responseHandled);
@@ -821,7 +881,9 @@ export class WebSocketService {
     
     // 处理设备状态消息 - 实时更新设备数据
     if (message.type === 'app/state' && message.body?.system?.udid) {
-      this.updateDevice(message.body);
+      if (!this.bufferInitialDeviceChange(message.body.system.udid, message.body.deviceSession, message.body)) {
+        this.updateDevice(message.body);
+      }
       return;
     }
 
@@ -854,26 +916,32 @@ export class WebSocketService {
     // 处理设备列表响应
     if (message.type === 'control/devices' && message.body && typeof message.body === 'object') {
       debugLog('ws', '收到设备列表响应');
-      
-      // 标记已收到设备列表响应
-      this.hasReceivedDeviceList = true;
-      
-      // 如果正在认证中，认为认证成功
-      if (this.isAuthenticating) {
-        debugLog('ws', '认证成功，收到设备列表响应');
-        this.clearAuthTimeout();
-        this.isAuthenticating = false;
-        this.isInitialLogin = false; // 标记为非首次登录
-        this.notifyAuthResult(true);
+      const firstSnapshot = !this.hasReceivedDeviceList;
+      // 编号只在服务端进程内唯一。网页单独重连时，原设备连接仍可继续保存草稿。
+      const sameServer = !!message.serverInstance && message.serverInstance === this.serverInstance;
+      if (firstSnapshot && !sameServer) this.deviceConnectionIds.clear();
+      this.serverInstance = message.serverInstance;
+      let snapshot = message.body;
+      if (this.initialDeviceChanges.size > 0) {
+        // 设备广播可能先于登录快照送达，只在本次连接内比较编号。
+        snapshot = Object.assign(Object.create(null), snapshot);
+        for (const [udid, { session, state }] of this.initialDeviceChanges) {
+          if (session !== undefined && snapshot[udid]?.deviceSession > session) continue;
+          if (state) snapshot[udid] = state;
+          else delete snapshot[udid];
+        }
+        this.initialDeviceChanges.clear();
       }
       
       // 后端返回的格式是 {udid: deviceData, udid2: deviceData2, ...}
       // 这里尽量复用未变化设备的引用，避免一次快照把整张表都变成“全量更新”
       const deviceArray: Device[] = [];
-      for (const [udid, deviceData] of Object.entries(message.body)) {
+      for (const [udid, deviceData] of Object.entries(snapshot)) {
         if (deviceData && typeof deviceData === 'object') {
           const existingIndex = this.getDeviceIndex(udid);
-          const existingDevice = existingIndex >= 0 ? this.devices[existingIndex] : undefined;
+          const previous = this.devices[existingIndex];
+          // 服务端重启后连接编号可以重新开始，以本次登录的快照为准。
+          const existingDevice = firstSnapshot && !sameServer && previous?.deviceSession !== (deviceData as Device).deviceSession ? undefined : previous;
           deviceArray.push(this.buildDeviceFromPayload(udid, deviceData, existingDevice, false));
         }
       }
@@ -882,9 +950,19 @@ export class WebSocketService {
       if (deviceListChanged) {
         this.devices = deviceArray;
         this.rebuildDeviceIndex();
+        for (const udid of this.deviceConnectionIds.keys()) {
+          if (!this.deviceIndexByUdid.has(udid)) this.deviceConnectionIds.delete(udid);
+        }
+      }
+      this.hasReceivedDeviceList = true;
+      if (this.isAuthenticating) {
+        this.clearAuthTimeout();
+        this.isAuthenticating = false;
+        this.isInitialLogin = false;
+        this.notifyAuthResult(true);
       }
       this.syncActiveLogSubscriptions();
-      if (deviceListChanged) {
+      if (firstSnapshot || deviceListChanged) {
         this.flushDeviceUpdate();
       }
       return;
@@ -971,6 +1049,11 @@ export class WebSocketService {
     existingDevice?: Device,
     preserveTransientSystemFields: boolean = false,
   ): Device {
+    if (existingDevice?.deviceSession && rawDevice.deviceSession && existingDevice.deviceSession !== rawDevice.deviceSession) {
+      if (existingDevice.deviceSession > rawDevice.deviceSession) return existingDevice;
+      this.deviceConnectionIds.delete(udid);
+      this.endDeviceRequests(udid, existingDevice.deviceSession, 'websocket.operation_unconfirmed');
+    }
     const nextDevice: Device = {
       ...(rawDevice as Record<string, any>),
       udid,
@@ -1076,6 +1159,7 @@ export class WebSocketService {
   private removeDevice(udid: string): void {
     if (!udid) return;
 
+    this.deviceConnectionIds.delete(udid);
     this.scriptStartStatesByUdid.delete(udid);
 
     const existingIndex = this.getDeviceIndex(udid);
@@ -1543,6 +1627,21 @@ export class WebSocketService {
 
   getDevices(): Device[] {
     return [...this.devices];
+  }
+
+  isDeviceOnline(udid: string): boolean {
+    return this.hasReceivedDeviceList && this.getConnectionStatus() === 'connected' && this.deviceIndexByUdid.has(udid);
+  }
+
+  getDeviceConnectionId(udid: string): symbol | undefined {
+    if (!this.isDeviceOnline(udid)) return;
+    let id = this.deviceConnectionIds.get(udid);
+    if (id === undefined) {
+      // 旧服务端没有设备连接编号，仍可区分断开前后打开的文件。
+      id = Symbol(udid);
+      this.deviceConnectionIds.set(udid, id);
+    }
+    return id;
   }
 
   setPassword(password: string): void {

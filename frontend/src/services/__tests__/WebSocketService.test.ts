@@ -422,6 +422,65 @@ describe('WebSocketService script message updates', () => {
     expect(vi.getTimerCount()).toBe(0);
   });
 
+  it('同一设备换连接时只结束旧请求，迟到的旧连接通知不影响新操作', async () => {
+    vi.useFakeTimers();
+    const service = new WebSocketService('ws://127.0.0.1:46980/api/ws', 'password');
+    service.connect();
+    const socket = FakeWebSocket.instances[0];
+    socket.open();
+    const receive = (message: object) => socket.onmessage?.({ data: JSON.stringify(message) });
+    receive({ type: 'control/devices', body: { phone: { deviceSession: 1 } } });
+    const old = service.listFilesAsync('phone', '/res');
+    const interrupted = expect(old).rejects.toBeInstanceOf(DeviceDisconnectedError);
+    expect(JSON.parse(socket.sent.at(-1)!).body.deviceSessions).toEqual({ phone: 1 });
+    receive({ type: 'app/state', body: { system: { udid: 'phone' }, deviceSession: 2 } });
+    await interrupted;
+
+    const next = service.listFilesAsync('phone', '/res');
+    const { requestId, deviceSessions } = JSON.parse(socket.sent.at(-1)!).body;
+    expect(deviceSessions).toEqual({ phone: 2 });
+    receive({ type: 'device/disconnect', body: 'phone', deviceSession: 1 });
+    expect(service.isDeviceOnline('phone')).toBe(true);
+    receive({ type: 'file/list', udid: 'phone', requestId, body: [] });
+    await expect(next).resolves.toEqual([]);
+
+    const stale = service.listFilesAsync('phone', '/res');
+    const refused = expect(stale).rejects.toBeInstanceOf(DeviceDisconnectedError);
+    receive({ type: 'device/request-ended', body: 'phone', deviceSession: 2, requestId: JSON.parse(socket.sent.at(-1)!).body.requestId });
+    await refused;
+    service.disconnect();
+  });
+
+  it('登录快照合并本次先到的设备变更，后续操作使用最新连接', async () => {
+    vi.useFakeTimers();
+    const service = new WebSocketService('ws://127.0.0.1:46980/api/ws', 'password');
+    service.connect();
+    const socket = FakeWebSocket.instances[0];
+    socket.open();
+    const receive = (message: object) => socket.onmessage?.({ data: JSON.stringify(message) });
+    receive({ type: 'app/state', body: { system: { udid: 'phone' }, deviceSession: 42 } });
+    receive({ type: 'device/disconnect', body: 'other', deviceSession: 40 });
+    receive({ type: 'control/devices', serverInstance: 'server-a', body: { phone: { deviceSession: 41 }, other: { deviceSession: 40 } } });
+    expect(service.isDeviceOnline('other')).toBe(false);
+    const list = service.listFilesAsync('phone', '/res');
+    const { requestId, deviceSessions } = JSON.parse(socket.sent.at(-1)!).body;
+    expect(deviceSessions).toEqual({ phone: 42 });
+    receive({ type: 'file/list', udid: 'phone', requestId, body: [] });
+    await expect(list).resolves.toEqual([]);
+
+    const openedOn = service.getDeviceConnectionId('phone');
+    for (const serverInstance of ['server-a', 'server-b']) {
+      FakeWebSocket.instances.at(-1)!.close(1006, 'lost');
+      await vi.advanceTimersByTimeAsync(3000);
+      const next = FakeWebSocket.instances.at(-1)!;
+      next.open();
+      next.onmessage?.({ data: JSON.stringify({ type: 'control/devices', serverInstance, body: { phone: { deviceSession: 42 } } }) });
+      expect(service.isDeviceOnline('phone')).toBe(true);
+      expect(service.getDeviceConnectionId('phone') === openedOn).toBe(serverInstance === 'server-a');
+    }
+    service.disconnect();
+  });
+
   it('文件列表错误和无效回包不会被当作空目录，空文件内容仍有效', async () => {
     vi.useFakeTimers();
     const service = new WebSocketService('ws://127.0.0.1:46980/api/ws', 'password');

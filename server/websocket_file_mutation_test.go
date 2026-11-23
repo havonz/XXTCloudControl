@@ -8,6 +8,78 @@ import (
 	"time"
 )
 
+func TestFileCommandStaysOnRequestedDeviceSession(t *testing.T) {
+	record := func(writes chan recordedWebSocketWrite) *SafeConn {
+		return &SafeConn{writeMessageHook: func(kind int, data []byte) error {
+			writes <- recordedWebSocketWrite{messageType: kind, data: data}
+			return nil
+		}}
+	}
+	replies, commands := make(chan recordedWebSocketWrite, 4), make(chan recordedWebSocketWrite, 2)
+	controller, old, current := record(replies), &SafeConn{}, record(commands)
+	setupHTTPBinProxyTestState(t, controller, nil)
+	setupSnapshotBatchDeviceState(t, map[string]*SafeConn{}, map[string]any{}, map[*SafeConn]string{})
+	ensureController(controller)
+	const udid = "session-test"
+	t.Cleanup(func() {
+		mu.Lock()
+		delete(deviceLife, udid)
+		mu.Unlock()
+	})
+	register := func(device *SafeConn) float64 {
+		t.Helper()
+		err := handleMessage(device, Message{Type: "app/state", Body: fields{"system": fields{"udid": udid}}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var state Message
+		if err := json.Unmarshal(receiveWebSocketWrite(t, replies).data, &state); err != nil {
+			t.Fatal(err)
+		}
+		return state.Body.(fields)["deviceSession"].(float64)
+	}
+	oldID := register(old)
+	if register(old) != oldID {
+		t.Fatal("a state update changed the connection ID")
+	}
+	newID := register(current)
+	if newID <= oldID {
+		t.Fatal("replacement connection did not get a new ID")
+	}
+	if err := handleMessage(controller, signTestControlMessage(t, "control/devices", nil, "session-list")); err != nil {
+		t.Fatal(err)
+	}
+	var snapshot struct {
+		ServerInstance string
+		Body           map[string]struct{ DeviceSession uint64 }
+	}
+	if err := json.Unmarshal(receiveWebSocketWrite(t, replies).data, &snapshot); err != nil ||
+		snapshot.ServerInstance == "" || snapshot.Body[udid].DeviceSession != uint64(newID) {
+		t.Fatalf("device list did not identify the current server and connection: %+v, %v", snapshot, err)
+	}
+	send := func(session float64, id string) {
+		t.Helper()
+		command := fields{"type": "file/copy", "devices": []string{udid}, "body": fields{"from": "/res/a", "to": "/res/b"},
+			"requestId": id, "deviceSessions": fields{udid: session}}
+		if err := handleMessage(controller, signTestControlMessage(t, "control/command", command, id)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	send(oldID, "old-request")
+	var ended Message
+	if err := json.Unmarshal(receiveWebSocketWrite(t, replies).data, &ended); err != nil ||
+		ended.Type != "device/request-ended" || ended.UDID != "" || ended.Body != udid ||
+		ended.RequestID != "old-request" || ended.DeviceSession != uint64(oldID) {
+		t.Fatalf("unexpected result for replaced connection: %+v, %v", ended, err)
+	}
+	send(newID, "new-request")
+	var delivered Message
+	if err := json.Unmarshal(receiveWebSocketWrite(t, commands).data, &delivered); err != nil ||
+		delivered.Type != "file/copy" || delivered.RequestID != "new-request" {
+		t.Fatalf("wrong command reached the replacement: %+v, %v", delivered, err)
+	}
+}
+
 func TestWebSocketFileMutationsProtectActiveTransfersAndParents(t *testing.T) {
 	cases := []struct {
 		name, command string

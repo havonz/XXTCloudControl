@@ -603,13 +603,20 @@ curl -L -o out.bin \
 
 ### 设备断开
 
+服务端在转发的 `app/state.body` 和设备列表条目中附带 `deviceSession`。同一设备重连时编号改变。需要等待回执的控制端可以在 `control/command.body.deviceSessions` 中按 UDID 传入发起操作时看到的编号。服务端只向匹配的连接下发命令。目标连接已结束时，服务端向发起方返回 `device/request-ended`，其中 `body` 为 UDID，`requestId` 和 `deviceSession` 对应该请求的目标。未指定编号的命令沿用按 UDID 路由的行为。
+
 服务端通知控制端：
 ```json
 {
   "type": "device/disconnect",
-  "body": "udid"
+  "body": "udid",
+  "deviceSession": 42
 }
 ```
+
+离线通知和请求结束通知由服务端生成。控制端据编号结束对应连接的等待。旧服务端的离线通知只有 UDID。
+
+设备列表响应还包含顶层字段 `serverInstance`，服务端每次启动都会生成新值。网页重新连接后，可用它和 `deviceSession` 一起确认原设备连接是否仍有效。
 
 ### 设备列表
 

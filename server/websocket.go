@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
+	"github.com/google/uuid"
 	"github.com/gorilla/websocket"
 )
 
@@ -28,6 +29,7 @@ const binaryHeaderSize = 24
 const stateRefreshIdleInterval = 300 * time.Second
 
 var lastStateRefreshWithoutControllersUnix int64
+var serverInstanceID = uuid.NewString()
 
 func parseBinaryHeader(data []byte) (string, uint32, uint32, bool) {
 	if len(data) < binaryHeaderSize {
@@ -205,6 +207,20 @@ func parseControlCommandBody(body interface{}) (ControlCommand, error) {
 		return ControlCommand{}, fmt.Errorf("invalid type in control/command")
 	}
 	out.Body = bodyMap["body"]
+	if raw, exists := bodyMap["deviceSessions"]; exists {
+		sessions, ok := raw.(map[string]interface{})
+		if !ok {
+			return ControlCommand{}, fmt.Errorf("invalid deviceSessions in control/command")
+		}
+		out.DeviceSessions = make(map[string]uint64, len(sessions))
+		for udid, value := range sessions {
+			session, ok := value.(float64)
+			if !ok || session < 1 || session > 1<<53-1 || float64(uint64(session)) != session {
+				return ControlCommand{}, fmt.Errorf("invalid device session in control/command")
+			}
+			out.DeviceSessions[udid] = uint64(session)
+		}
+	}
 	if requestID, ok := toString(bodyMap["requestId"]); ok {
 		out.RequestID = requestID
 	} else if _, exists := bodyMap["requestId"]; exists {
@@ -466,10 +482,11 @@ func snapshotControllerConnsLocked() []*SafeConn {
 
 // snapshotDeviceConnsByIDsLocked copies device sockets for the given IDs.
 // Caller must hold mu lock (read or write).
-func snapshotDeviceConnsByIDsLocked(deviceIDs []string) map[string]*SafeConn {
+func snapshotDeviceConnsByIDsLocked(deviceIDs []string, sessions map[string]uint64) map[string]*SafeConn {
 	deviceConns := make(map[string]*SafeConn, len(deviceIDs))
 	for _, udid := range deviceIDs {
-		if deviceConn, exists := deviceLinks[udid]; exists {
+		session := sessions[udid]
+		if deviceConn := deviceLinks[udid]; deviceConn != nil && (session == 0 || session == deviceConn.deviceSession) {
 			deviceConns[udid] = deviceConn
 		}
 	}
@@ -777,6 +794,9 @@ func forwardDeviceMessageToControllers(conn *SafeConn, data Message) error {
 // handleMessage processes incoming WebSocket messages
 func handleMessage(conn *SafeConn, data Message) error {
 	switch data.Type {
+	case "device/disconnect", "device/request-ended":
+		// 只有服务端持有连接生命周期，设备回包不能成为控制端的离线通知。
+		return nil
 	case "screen/snapshot":
 		if strings.HasPrefix(data.RequestID, mcpSnapshotPrefix) {
 			handleMCPSnapshotReply(conn, data)
@@ -798,11 +818,9 @@ func handleMessage(conn *SafeConn, data Message) error {
 		}
 		mu.RUnlock()
 
-		response := Message{
-			Type: "control/devices",
-			Body: deviceTableSnapshot,
-		}
-		responseBytes, err := json.Marshal(response)
+		responseBytes, err := json.Marshal(gin.H{
+			"type": "control/devices", "body": deviceTableSnapshot, "serverInstance": serverInstanceID,
+		})
 		if err != nil {
 			return err
 		}
@@ -859,12 +877,12 @@ func handleMessage(conn *SafeConn, data Message) error {
 		var deviceConns map[string]*SafeConn
 		if cmdBody.Type == "key/global-keyboard" {
 			mu.Lock()
-			deviceConns = snapshotDeviceConnsByIDsLocked(cmdBody.Devices)
+			deviceConns = snapshotDeviceConnsByIDsLocked(cmdBody.Devices, cmdBody.DeviceSessions)
 			updateHardwareKeyboardOwnersLocked(conn, keyboardOwner, keyboardAction, cmdBody.Devices, deviceConns)
 			mu.Unlock()
 		} else {
 			mu.RLock()
-			deviceConns = snapshotDeviceConnsByIDsLocked(cmdBody.Devices)
+			deviceConns = snapshotDeviceConnsByIDsLocked(cmdBody.Devices, cmdBody.DeviceSessions)
 			mu.RUnlock()
 		}
 
@@ -891,6 +909,9 @@ func handleMessage(conn *SafeConn, data Message) error {
 					broadcastDeviceMessage(udid, messageCode, nil)
 				}
 				writeTextMessageAsync(deviceConn, cmdBytes)
+			} else if session := cmdBody.DeviceSessions[udid]; session != 0 && cmdBody.RequestID != "" {
+				// 面板可能还没收到重连状态，旧连接上的命令不能转给新的连接。
+				sendMessageAsync(conn, Message{Type: "device/request-ended", Body: udid, DeviceSession: session, RequestID: cmdBody.RequestID})
 			}
 		}
 
@@ -909,7 +930,7 @@ func handleMessage(conn *SafeConn, data Message) error {
 
 		var deviceConns map[string]*SafeConn
 		mu.RLock()
-		deviceConns = snapshotDeviceConnsByIDsLocked(cmdsBody.Devices)
+		deviceConns = snapshotDeviceConnsByIDsLocked(cmdsBody.Devices, nil)
 		mu.RUnlock()
 
 		commandPayloads := make([][]byte, 0, len(cmdsBody.Commands))
@@ -1019,7 +1040,7 @@ func handleMessage(conn *SafeConn, data Message) error {
 
 		var deviceConns map[string]*SafeConn
 		mu.RLock()
-		deviceConns = snapshotDeviceConnsByIDsLocked(httpReq.Devices)
+		deviceConns = snapshotDeviceConnsByIDsLocked(httpReq.Devices, nil)
 		mu.RUnlock()
 
 		for _, udid := range httpReq.Devices {
@@ -1077,7 +1098,7 @@ func handleMessage(conn *SafeConn, data Message) error {
 			Controller: conn,
 			Devices:    httpReq.Devices,
 		}
-		deviceConns = snapshotDeviceConnsByIDsLocked(httpReq.Devices)
+		deviceConns = snapshotDeviceConnsByIDsLocked(httpReq.Devices, nil)
 		mu.Unlock()
 
 		for _, udid := range httpReq.Devices {
@@ -1308,6 +1329,11 @@ func handleMessage(conn *SafeConn, data Message) error {
 		if replaced != nil && replaced != conn {
 			abortInternalHTTPBinRequestsForDevice(replaced, "device reconnected")
 		}
+		if conn.deviceSession == 0 {
+			lastDeviceSession++
+			conn.deviceSession = lastDeviceSession
+		}
+		bodyMap["deviceSession"] = conn.deviceSession
 		deviceLinks[udid] = conn
 		deviceLinksMap[conn] = udid
 		deviceTable[udid] = data.Body
@@ -1609,8 +1635,9 @@ func handleDisconnection(conn *SafeConn) {
 
 	if disconnectUDID != "" && len(disconnectTargets) > 0 {
 		disconnectMsg := Message{
-			Type: "device/disconnect",
-			Body: disconnectUDID,
+			Type:          "device/disconnect",
+			Body:          disconnectUDID,
+			DeviceSession: conn.deviceSession,
 		}
 		disconnectPayload, err := json.Marshal(disconnectMsg)
 		if err != nil {

@@ -118,23 +118,25 @@ var passhash []byte
 
 // Message represents a WebSocket message
 type Message struct {
-	Type      string      `json:"type"`
-	Body      interface{} `json:"body,omitempty"`
-	RequestID string      `json:"requestId,omitempty"`
-	TS        int64       `json:"ts,omitempty"`
-	Nonce     string      `json:"nonce,omitempty"`
-	Sign      string      `json:"sign,omitempty"`
-	UDID      string      `json:"udid,omitempty"`
-	Error     string      `json:"error,omitempty"`
-	ErrorCode string      `json:"errorCode,omitempty"`
+	Type          string      `json:"type"`
+	Body          interface{} `json:"body,omitempty"`
+	RequestID     string      `json:"requestId,omitempty"`
+	TS            int64       `json:"ts,omitempty"`
+	Nonce         string      `json:"nonce,omitempty"`
+	Sign          string      `json:"sign,omitempty"`
+	UDID          string      `json:"udid,omitempty"`
+	DeviceSession uint64      `json:"deviceSession,omitempty"`
+	Error         string      `json:"error,omitempty"`
+	ErrorCode     string      `json:"errorCode,omitempty"`
 }
 
 // ControlCommand represents a single control command
 type ControlCommand struct {
-	Devices   []string    `json:"devices"`
-	Type      string      `json:"type"`
-	Body      interface{} `json:"body,omitempty"`
-	RequestID string      `json:"requestId,omitempty"`
+	Devices        []string          `json:"devices"`
+	Type           string            `json:"type"`
+	Body           interface{}       `json:"body,omitempty"`
+	RequestID      string            `json:"requestId,omitempty"`
+	DeviceSessions map[string]uint64 `json:"deviceSessions,omitempty"`
 }
 
 // LogSubscribeRequest represents log subscription control for devices
@@ -252,6 +254,7 @@ var (
 	deviceTable            = make(map[string]interface{})
 	deviceLinks            = make(map[string]*SafeConn)
 	deviceLinksMap         = make(map[*SafeConn]string)
+	lastDeviceSession      uint64
 	controllers            = make(map[*SafeConn]bool)
 	deviceLife             = make(map[string]int)
 	logSubscriptions       = make(map[string]map[*SafeConn]bool)
