@@ -18,6 +18,7 @@ export const GlobalDialog: Component<GlobalDialogProps> = (props) => {
   const { t } = useI18n();
   const [inputValue, setInputValue] = createSignal(props.defaultValue || '');
   let inputRef: HTMLInputElement | undefined;
+  let footerRef: HTMLDivElement | undefined;
 
   const collection = createMemo(() => 
     createListCollection({ items: props.options || [] })
@@ -56,6 +57,8 @@ export const GlobalDialog: Component<GlobalDialogProps> = (props) => {
 
   const handleKeyDown = (e: KeyboardEvent) => {
     if (e.key === 'Enter') {
+      // 浏览器会用回车点击当前按钮，额外确认会把“取消”也当作“确定”。
+      if (footerRef?.contains(document.activeElement)) return;
       handleConfirm();
     } else if (e.key === 'Escape') {
       handleCancel();
@@ -117,7 +120,7 @@ export const GlobalDialog: Component<GlobalDialogProps> = (props) => {
             </div>
           </Show>
         </div>
-        <div class={styles.footer}>
+        <div class={styles.footer} ref={footerRef}>
           <Show when={props.type !== 'alert'}>
             <button class={`${styles.btn} ${styles.cancelBtn}`} onClick={handleCancel}>
               {t('common.cancel')}

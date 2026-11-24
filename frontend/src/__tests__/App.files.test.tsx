@@ -374,6 +374,22 @@ describe('App device file responses', () => {
     reply(requests('file/list')[4], [file('old.txt'), file('new.txt')]);
   });
 
+  it.each(['鼠标', '回车'])('删除弹窗用%s激活“取消”时关闭弹窗且不发送删除命令', async activation => {
+    feedback.realDialogs = true;
+    const host = await open(41);
+    reply(requests('file/list')[0], [file('notes.txt')]);
+    await contextAction('notes.txt', 'common.delete');
+    const cancel = button('common.cancel');
+    cancel.focus();
+    // happy-dom 不会为 Enter 合成原生点击，按事件是否允许默认动作补上这一步。
+    if (activation === '鼠标' || cancel.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }))) {
+      cancel.click();
+    }
+    await Promise.resolve();
+    expect(host.contains(cancel)).toBe(false);
+    expect(requests('file/delete')).toHaveLength(0);
+  });
+
   it.each(['common.delete', 'common.rename'])('网页重连后，断线前未确认的 %s 自动取消', async action => {
     feedback.realDialogs = true;
     const host = await open(41);
