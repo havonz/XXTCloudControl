@@ -14,8 +14,6 @@ import { useTheme } from './components/ThemeContext';
 import LanguageSelect from './components/LanguageSelect';
 import { IconMoon, IconSun, IconDesktop } from './icons';
 import styles from './App.module.css';
-import { ScannedFile } from './utils/fileUpload';
-import { runWithConcurrency } from './utils/runWithConcurrency';
 import { setApiBaseUrl, authFetch } from './services/httpAuth';
 import { debugLog } from './utils/debugLogger';
 import { useI18n } from './i18n';
@@ -649,16 +647,8 @@ const App: Component = () => {
               toast.showError(path ? `${path}: ${error}` : error);
             }
           }
-        } else if (message.type === 'pasteboard/read') {
-
-          // 剪贴板读取响应会通过消息系统传递给DeviceList组件
-        } else if (message.type === 'pasteboard/write') {
-
-          if (message.error) {
-            console.error('剪贴板写入失败:', message.error);
-          } else {
-
-          }
+        } else if (message.type === 'pasteboard/write' && message.error) {
+          console.error('剪贴板写入失败:', message.error);
         } else if (message.type === 'transfer/progress') {
           const { percent, currentBytes, totalBytes, targetPath } = message.body;
           debugLog('transfer', `⏳ Transfer progress (${targetPath}): ${percent.toFixed(1)}% (${currentBytes}/${totalBytes})`);
@@ -727,16 +717,6 @@ const App: Component = () => {
     }
   };
 
-  const handleStartScript = (scriptName: string) => {
-    if (wsService && selectedDevices().length > 0) {
-      const deviceUdids = selectedDevices().map(device => device.udid);
-      wsService.startScript(deviceUdids, scriptName);
-
-    } else {
-      console.warn('未选择设备或WebSocket服务未连接');
-    }
-  };
-
   const handleStopScript = () => {
     if (wsService && selectedDevices().length > 0) {
       const deviceUdids = selectedDevices().map(device => device.udid);
@@ -755,50 +735,6 @@ const App: Component = () => {
     } else {
       console.warn('未选择设备或WebSocket服务未连接');
     }
-  };
-
-  const handleUploadFiles = async (scannedFiles: ScannedFile[], uploadPath: string) => {
-    if (!wsService) {
-      console.warn('WebSocket服务未连接');
-      return;
-    }
-
-    if (selectedDevices().length === 0) {
-      console.warn('未选择设备');
-      return;
-    }
-
-    if (!scannedFiles || scannedFiles.length === 0) {
-      console.warn('未选择文件');
-      return;
-    }
-
-    const activeWsService = wsService;
-    const deviceUdids = selectedDevices().map(device => device.udid);
-
-    await runWithConcurrency(scannedFiles, 3, async ({ file, relativePath }) => {
-      try {
-        // 构建完整的文件路径
-        const fullPath = uploadPath.endsWith('/') ? `${uploadPath}${relativePath}` : `${uploadPath}/${relativePath}`;
-
-        // 大文件走 HTTP 传输，避免 WebSocket + Base64 带来的额外内存和带宽开销
-        if (FileTransferService.shouldUseLargeFileTransfer(file)) {
-          const results = await fileTransferService.uploadFileToDevices(deviceUdids, file, fullPath);
-          results.forEach((result, index) => {
-            if (!result.success) {
-              console.error(`上传大文件 ${relativePath} 到设备 ${deviceUdids[index]} 失败:`, result.error);
-            }
-          });
-          return;
-        }
-
-        // 小文件走 WebSocket 直传
-        const base64Data = await fileToBase64(file);
-        await activeWsService.uploadFile(deviceUdids, fullPath, base64Data);
-      } catch (error) {
-        console.error(`上传文件 ${relativePath} 失败:`, error);
-      }
-    });
   };
 
   // 将文件转换为Base64格式
@@ -1348,10 +1284,8 @@ const App: Component = () => {
                 onDeviceSelect={handleDeviceSelect}
                 selectedDevices={selectedDevices}
                 onRefresh={handleRefreshDevices}
-                onStartScript={handleStartScript}
                 onStopScript={handleStopScript}
                 onRespringDevices={handleRespringDevices}
-                onUploadFiles={handleUploadFiles}
                 onOpenFileBrowser={handleOpenFileBrowser}
                 webSocketService={wsService}
                 isLoading={isLoadingDevices()}

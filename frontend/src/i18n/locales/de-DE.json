@@ -307,16 +307,6 @@
       "other": "{count} Geräte ausgewählt"
     },
     "add_to_group_count": "Zur Gruppe hinzufügen ({count})",
-    "upload_to_selected_devices": "Dateien auf ausgewählte Geräte hochladen",
-    "upload_path": "Zielpfad:",
-    "drop_or_click": "Dateien hier ablegen oder zum Auswählen klicken",
-    "upload_target_count": {
-      "one": "Dateien werden auf {count} Gerät hochgeladen",
-      "other": "Dateien werden auf {count} Geräte hochgeladen"
-    },
-    "start_upload": "Hochladen starten",
-    "upload_request_sent": "Anforderung zum Hochladen der Datei gesendet",
-    "upload_failed": "Hochladen der Datei fehlgeschlagen",
     "websocket_not_connected": "Die WebSocket-Verbindung ist nicht verbunden",
     "choose_script_first": "Wählen Sie zuerst ein Skript aus",
     "script_started": "Skript gesendet und gestartet",
@@ -552,22 +542,7 @@
     },
     "dictionary_set_value": "Wert festlegen",
     "dictionary_send_queue": "An Warteschlange senden",
-    "dictionary_sending": "Wird gesendet…",
-    "clipboard_title": "Zwischenablage",
-    "clipboard_type": "Datentyp:",
-    "clipboard_content": "Inhalt:",
-    "clipboard_required": "Inhalt eingeben",
-    "clipboard_plain_text": "Nur Text",
-    "clipboard_png": "PNG-Bild",
-    "clipboard_text_placeholder": "Textinhalt eingeben…",
-    "clipboard_image_placeholder": "Base64-Bilddaten eingeben…",
-    "clipboard_read": "Zwischenablage lesen",
-    "clipboard_reading": "Wird gelesen…",
-    "clipboard_write": "In Zwischenablage schreiben",
-    "clipboard_read_disabled": "Die Zwischenablage kann nur gelesen werden, wenn die synchrone Steuerung deaktiviert ist",
-    "clipboard_read_title": "Inhalt der Zwischenablage des aktuellen Geräts lesen",
-    "clipboard_read_failed": "Zwischenablage konnte nicht gelesen werden",
-    "clipboard_write_failed": "Zwischenablage konnte nicht beschrieben werden"
+    "dictionary_sending": "Wird gesendet…"
   },
   "files": {
     "invalid_response": "Das Gerät hat ungültige Dateidaten zurückgegeben",
@@ -719,23 +694,6 @@
     "installed_delete_failed": "Installation abgeschlossen, das Paket konnte jedoch nicht gelöscht werden: {msg}",
     "install_success": "Steuerungsskript installiert: {name}",
     "script_exists": "Das Skript „{name}“ ist bereits vorhanden"
-  },
-  "server_upload": {
-    "title": "Dateien auf den Server hochladen",
-    "target_directory": "Zielverzeichnis",
-    "scripts_description": "Speichert Skriptdateien (.lua usw.)",
-    "files_description": "Speichert allgemeine Dateien",
-    "reports_description": "Speichert Berichtsdateien",
-    "subdirectory": "Unterverzeichnis (optional)",
-    "subdirectory_placeholder": "Beispiel: unterordner/weiterer",
-    "selected_files": {
-      "one": "{count} Datei ausgewählt",
-      "other": "{count} Dateien ausgewählt"
-    },
-    "upload_files": {
-      "one": "{count} Datei hochladen",
-      "other": "{count} Dateien hochladen"
-    }
   },
   "bind": {
     "title": "Gerätezuordnung",

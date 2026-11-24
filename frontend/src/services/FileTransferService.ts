@@ -4,8 +4,6 @@ import { localizeApiError } from '../utils/apiError';
 import { runWithConcurrency } from '../utils/runWithConcurrency';
 import type { WebSocketService } from './WebSocketService';
 
-const LARGE_FILE_THRESHOLD = 128 * 1024; // 128KB
-
 export interface TransferProgress {
   token: string;
   deviceSN: string;
@@ -64,17 +62,6 @@ export class FileTransferService {
     this.baseUrl = url;
   }
   
-  /**
-   * Check if a file should use large file transfer (HTTP) instead of WebSocket
-   */
-  static shouldUseLargeFileTransfer(file: File): boolean {
-    return file.size > LARGE_FILE_THRESHOLD;
-  }
-  
-  static shouldUseLargeFileTransferForBytes(size: number): boolean {
-    return size > LARGE_FILE_THRESHOLD;
-  }
-
   private joinServerPath(dir: string, name: string): string {
     const cleanDir = dir.replace(/\/+$/, '');
     return cleanDir ? `${cleanDir}/${name}` : name;

@@ -560,15 +560,6 @@ export class WebSocketService {
     return { sent, reply };
   }
 
-  async startScript(deviceUdids: string[], scriptName: string): Promise<void> {
-    this.sendDeviceCommand(deviceUdids, 'script/run', {
-      body: { name: scriptName || '' },
-      missingPasswordMessage: '未设置密码，无法启动脚本',
-      missingDevicesMessage: '未选择设备，无法启动脚本',
-      errorMessage: '启动脚本失败:',
-    });
-  }
-
   async stopScript(deviceUdids: string[]): Promise<void> {
     this.sendDeviceCommand(deviceUdids, 'script/stop', {
       missingPasswordMessage: '未设置密码，无法停止脚本',
@@ -609,45 +600,6 @@ export class WebSocketService {
     });
   }
 
-  async uploadFile(deviceUdids: string[], filePath: string, fileData: string): Promise<void> {
-    if (!deviceUdids || deviceUdids.length === 0) {
-      console.error('未选择设备，无法上传文件');
-      return;
-    }
-
-    if (!filePath) {
-      console.error('未指定文件路径，无法上传文件');
-      return;
-    }
-
-    if (fileData === undefined || fileData === null) {
-      console.error('文件数据为空，无法上传文件');
-      return;
-    }
-
-    this.sendDeviceCommand(deviceUdids, 'file/put', {
-      body: {
-        path: filePath,
-        data: fileData,
-      },
-      missingPasswordMessage: '未设置密码，无法上传文件',
-      missingDevicesMessage: '未选择设备，无法上传文件',
-      errorMessage: '上传文件失败:',
-    });
-  }
-
-  // 列出文件目录
-  async listFiles(deviceUdid: string, path: string): Promise<void> {
-    this.sendDeviceCommand([deviceUdid], 'file/list', {
-      body: { path },
-      requireOpenConnection: true,
-      missingDevicesMessage: '未选择设备，无法获取文件列表',
-      errorMessage: '获取文件列表失败:',
-    });
-  }
-
-  // 列出文件目录 (Promise 版本，用于递归扫描)
-  // 使用 sendCommandAsync 实现精确的 requestId 匹配
   async listFilesAsync(deviceUdid: string, path: string): Promise<DeviceFileEntry[]> {
     const device = this.devices[this.getDeviceIndex(deviceUdid)];
     // 目录条目中的空格属于名称，列表和后续操作须使用同一条路径。
@@ -720,75 +672,6 @@ export class WebSocketService {
     return true;
   }
 
-  // 删除文件
-  async deleteFile(deviceUdid: string, path: string): Promise<void> {
-    this.sendDeviceCommand([deviceUdid], 'file/delete', {
-      body: { path },
-      requireOpenConnection: true,
-      missingDevicesMessage: '未选择设备，无法删除文件',
-      errorMessage: '删除文件失败:',
-    });
-  }
-
-  // 创建目录
-  async createDirectory(deviceUdid: string, path: string): Promise<void> {
-    this.sendDeviceCommand([deviceUdid], 'file/put', {
-      body: {
-        path,
-        directory: true,
-      },
-      requireOpenConnection: true,
-      missingDevicesMessage: '未选择设备，无法创建目录',
-      errorMessage: '创建目录失败:',
-    });
-  }
-
-  // 下载文件
-  async downloadFile(udid: string, path: string): Promise<void> {
-    this.sendDeviceCommand([udid], 'file/get', {
-      body: { path },
-      missingPasswordMessage: '未设置密码，无法下载文件',
-      missingDevicesMessage: '未选择设备，无法下载文件',
-      errorMessage: '下载文件失败:',
-    });
-  }
-
-  // 移动/重命名文件
-  async moveFile(deviceUdid: string, fromPath: string, toPath: string): Promise<void> {
-    this.sendDeviceCommand([deviceUdid], 'file/move', {
-      body: {
-        from: fromPath,
-        to: toPath,
-      },
-      requireOpenConnection: true,
-      missingDevicesMessage: '未选择设备，无法移动文件',
-      errorMessage: '移动文件失败:',
-    });
-  }
-
-  // 复制文件
-  async copyFile(deviceUdid: string, fromPath: string, toPath: string): Promise<void> {
-    this.sendDeviceCommand([deviceUdid], 'file/copy', {
-      body: {
-        from: fromPath,
-        to: toPath,
-      },
-      requireOpenConnection: true,
-      missingDevicesMessage: '未选择设备，无法复制文件',
-      errorMessage: '复制文件失败:',
-    });
-  }
-
-  // 读取文本文件内容
-  async readFile(deviceUdid: string, path: string): Promise<void> {
-    this.sendDeviceCommand([deviceUdid], 'file/get', {
-      body: { path },
-      requireOpenConnection: true,
-      missingDevicesMessage: '未选择设备，无法读取文件',
-      errorMessage: '读取文件失败:',
-    });
-  }
-
   // 读取剪贴板
   async readClipboard(deviceUdids: string[]): Promise<void> {
     if (!this.ws || this.ws.readyState !== WebSocket.OPEN || !this.password) {
@@ -839,19 +722,6 @@ export class WebSocketService {
     } catch (error) {
       console.error('写入剪贴板失败:', error);
     }
-  }
-
-  // 屏幕截图
-  async takeScreenshot(deviceUdid: string, scale: number = 30): Promise<void> {
-    this.sendDeviceCommand([deviceUdid], 'screen/snapshot', {
-      body: {
-        format: 'png',
-        scale,
-      },
-      requireOpenConnection: true,
-      missingDevicesMessage: '未选择设备，无法屏幕截图',
-      errorMessage: '屏幕截图失败:',
-    });
   }
 
   private handleMessage(message: any): void {

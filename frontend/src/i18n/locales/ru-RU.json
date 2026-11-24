@@ -328,18 +328,6 @@
       "other": "Выбрано {count} устройства"
     },
     "add_to_group_count": "Добавить в группу ({count})",
-    "upload_to_selected_devices": "Отправить файлы на выбранные устройства",
-    "upload_path": "Путь загрузки:",
-    "drop_or_click": "Перетащите файлы сюда или нажмите, чтобы выбрать",
-    "upload_target_count": {
-      "one": "Файлы будут загружены на {count} устройство",
-      "few": "Файлы будут загружены на {count} устройства",
-      "many": "Файлы будут загружены на {count} устройств",
-      "other": "Файлы будут загружены на {count} устройства"
-    },
-    "start_upload": "Начать загрузку",
-    "upload_request_sent": "Запрос на загрузку файла отправлен",
-    "upload_failed": "Не удалось загрузить файл",
     "websocket_not_connected": "WebSocket не подключён",
     "choose_script_first": "Сначала выберите скрипт",
     "script_started": "Скрипт отправлен и запущен",
@@ -613,22 +601,7 @@
     },
     "dictionary_set_value": "Задать значение",
     "dictionary_send_queue": "Отправить в очередь",
-    "dictionary_sending": "Отправка...",
-    "clipboard_title": "Буфер обмена",
-    "clipboard_type": "Тип данных:",
-    "clipboard_content": "Содержимое:",
-    "clipboard_required": "Введите содержимое",
-    "clipboard_plain_text": "Обычный текст",
-    "clipboard_png": "Изображение PNG",
-    "clipboard_text_placeholder": "Введите текст...",
-    "clipboard_image_placeholder": "Введите данные изображения в формате Base64...",
-    "clipboard_read": "Прочитать буфер обмена",
-    "clipboard_reading": "Чтение...",
-    "clipboard_write": "Записать в буфер обмена",
-    "clipboard_read_disabled": "Чтение буфера обмена доступно только при отключённом синхронном управлении",
-    "clipboard_read_title": "Прочитать содержимое буфера обмена текущего устройства",
-    "clipboard_read_failed": "Не удалось прочитать буфер обмена",
-    "clipboard_write_failed": "Не удалось записать в буфер обмена"
+    "dictionary_sending": "Отправка..."
   },
   "files": {
     "invalid_response": "Устройство вернуло некорректные данные файла",
@@ -816,27 +789,6 @@
     "installed_delete_failed": "Установка завершена, но не удалось удалить пакет: {msg}",
     "install_success": "Управляющий скрипт установлен: {name}",
     "script_exists": "Скрипт «{name}» уже существует"
-  },
-  "server_upload": {
-    "title": "Загрузить файлы на сервер",
-    "target_directory": "Целевая папка",
-    "scripts_description": "Хранение файлов скриптов (.lua и других)",
-    "files_description": "Хранение обычных файлов",
-    "reports_description": "Хранение файлов отчётов",
-    "subdirectory": "Вложенная папка (необязательно)",
-    "subdirectory_placeholder": "Например: подпапка/другая",
-    "selected_files": {
-      "one": "Выбран {count} файл",
-      "few": "Выбрано {count} файла",
-      "many": "Выбрано {count} файлов",
-      "other": "Выбрано {count} файла"
-    },
-    "upload_files": {
-      "one": "Загрузить {count} файл",
-      "few": "Загрузить {count} файла",
-      "many": "Загрузить {count} файлов",
-      "other": "Загрузить {count} файла"
-    }
   },
   "bind": {
     "title": "Привязка устройства",

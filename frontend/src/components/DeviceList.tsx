@@ -45,7 +45,6 @@ import { createStore, produce } from 'solid-js/store';
 import { useScriptConfigManager } from '../hooks/useScriptConfigManager';
 import ScriptConfigModal from './ScriptConfigModal';
 import { authFetch } from '../services/httpAuth';
-import { scanEntries, ScannedFile } from '../utils/fileUpload';
 import { buildBatchSnapshotFeedback, type BatchScreenshotSaveResult } from '../utils/batchSnapshotFeedback';
 import { DEVICE_SELECTED_SCRIPT, isDeviceSelectedScript, normalizeDeviceSelectedScript } from '../utils/scriptSelection';
 import {
@@ -76,10 +75,8 @@ interface DeviceListProps {
   onDeviceSelect: (devices: Device[], touchedDeviceIds: readonly string[]) => void;
   selectedDevices: Accessor<Device[]>;
   onRefresh: () => void;
-  onStartScript: (scriptName: string) => void;
   onStopScript: () => void;
   onRespringDevices: () => void;
-  onUploadFiles: (files: ScannedFile[], uploadPath: string) => Promise<void>;
   onOpenFileBrowser: (deviceUdid: string, deviceName: string) => void;
   webSocketService: WebSocketService | null;
   isLoading: boolean;
@@ -194,8 +191,6 @@ const DeviceList: Component<DeviceListProps> = (props) => {
     document.body.classList.remove('resizing');
   };
 
-  
-  // Upload modal state
   const [showDeviceBindingModal, setShowDeviceBindingModal] = createSignal(false);
   const [showDictionaryModal, setShowDictionaryModal] = createSignal(false);
   const [showScriptSelectionModal, setShowScriptSelectionModal] = createSignal(false);
@@ -205,12 +200,6 @@ const DeviceList: Component<DeviceListProps> = (props) => {
   const serverFileBrowserActivated = createMemo<boolean>(opened => opened || showServerFileBrowser(), false);
   const [showLogStreamModal, setShowLogStreamModal] = createSignal(false);
   const [logStreamDevice, setLogStreamDevice] = createSignal<Device | null>(null);
-  const [showUploadModal, setShowUploadModal] = createSignal(false);
-  const [modalUploadPath, setModalUploadPath] = createSignal('/lua/scripts');
-  const [modalUploadFiles, setModalUploadFiles] = createSignal<ScannedFile[]>([]);
-  const [modalIsDragOver, setModalIsDragOver] = createSignal(false);
-  let modalFileInputRef: HTMLInputElement | undefined;
-  
   // More actions menu state
   const [showMoreActions, setShowMoreActions] = createSignal(false);
   
@@ -1413,73 +1402,6 @@ const DeviceList: Component<DeviceListProps> = (props) => {
     props.onRespringDevices();
   };
 
-  // Modal upload functions
-  const handleModalDragOver = (e: DragEvent) => {
-    e.preventDefault();
-    setModalIsDragOver(true);
-  };
-
-  const handleModalDragLeave = (e: DragEvent) => {
-    e.preventDefault();
-    setModalIsDragOver(false);
-  };
-
-  const handleModalDrop = async (e: DragEvent) => {
-    e.preventDefault();
-    setModalIsDragOver(false);
-    
-    if (e.dataTransfer?.items) {
-      const scannedFiles = await scanEntries(e.dataTransfer.items);
-      if (scannedFiles.length > 0) {
-        setModalUploadFiles(prev => [...prev, ...scannedFiles]);
-      }
-    } else if (e.dataTransfer?.files) {
-      const files = Array.from(e.dataTransfer.files);
-      const scannedFiles: ScannedFile[] = files.map(file => ({ file, relativePath: file.name }));
-      setModalUploadFiles(prev => [...prev, ...scannedFiles]);
-    }
-  };
-
-  const handleModalFileSelect = (e: Event) => {
-    const target = e.target as HTMLInputElement;
-    if (target.files) {
-      const files = Array.from(target.files);
-      const scannedFiles: ScannedFile[] = files.map(file => ({ 
-        file, 
-        relativePath: (file as any).webkitRelativePath || file.name 
-      }));
-      setModalUploadFiles(prev => [...prev, ...scannedFiles]);
-    }
-  };
-
-  const openModalFileDialog = () => {
-    if (modalFileInputRef) {
-      modalFileInputRef.click();
-    }
-  };
-
-  const removeModalFile = (index: number) => {
-    setModalUploadFiles(prev => prev.filter((_, i) => i !== index));
-  };
-
-  const handleModalUpload = async () => {
-    if (modalUploadFiles().length === 0 || props.selectedDevices().length === 0) {
-      return;
-    }
-
-    try {
-      await props.onUploadFiles(modalUploadFiles(), modalUploadPath());
-      showToastMessage(t('device_list.upload_request_sent'));
-      setModalUploadFiles([]);
-      setShowUploadModal(false);
-    } catch (error) {
-      console.error('文件上传失败:', error);
-      showToastMessage(t('device_list.upload_failed'));
-    }
-  };
-
-
-
   // WebRTC 实时控制
   const handleOpenWebRTCControl = () => {
     if (props.selectedDevices().length === 0) {
@@ -1593,11 +1515,6 @@ const DeviceList: Component<DeviceListProps> = (props) => {
       console.error('选择脚本失败:', error);
       showToastMessage(t('device_list.select_script_failed'));
     }
-  };
-  
-  const handleModalCancel = () => {
-    setModalUploadFiles([]);
-    setShowUploadModal(false);
   };
   
   const handleUploadScript = async (scriptName: string) => {
@@ -2429,86 +2346,6 @@ const DeviceList: Component<DeviceListProps> = (props) => {
           </div>
         </div>
       </div>
-        
-        {/* Upload Modal */}
-        <Show when={showUploadModal()}>
-          <div class={styles.modalOverlay} onClick={handleModalCancel}>
-            <div class={styles.modalContent} onClick={(e) => e.stopPropagation()}>
-              <div class={styles.modalHeader}>
-                <h3>{t('device_list.upload_to_selected_devices')}</h3>
-              </div>
-              
-              <div class={styles.modalBody}>
-                <div class={styles.inputGroup}>
-                  <label class={styles.inputLabel}>{t('device_list.upload_path')}</label>
-                  <input
-                    type="text"
-                    value={modalUploadPath()}
-                    onInput={(e) => setModalUploadPath(e.currentTarget.value)}
-                    class={styles.pathInput}
-                  />
-                </div>
-                
-                <div 
-                  class={`${styles.dropZone} ${modalIsDragOver() ? styles.dragOver : ''}`}
-                  onDragOver={handleModalDragOver}
-                  onDragLeave={handleModalDragLeave}
-                  onDrop={handleModalDrop}
-                  onClick={openModalFileDialog}
-                >
-                  <div class={styles.dropText}>
-                    {t('device_list.drop_or_click')}
-                  </div>
-                  <input
-                    ref={(el) => modalFileInputRef = el}
-                    type="file"
-                    multiple
-                    style={{ display: 'none' }}
-                    onChange={handleModalFileSelect}
-                  />
-                </div>
-                
-                <Show when={modalUploadFiles().length > 0}>
-                  <div class={styles.fileList}>
-                    <For each={modalUploadFiles()}>
-                      {(item, index) => (
-                        <div class={styles.fileItem}>
-                          <span class={styles.modalFileName}>{item.relativePath}</span>
-                          <button 
-                            onClick={() => removeModalFile(index())}
-                            class={styles.removeFileButton}
-                          >
-                            ×
-                          </button>
-                        </div>
-                      )}
-                    </For>
-                  </div>
-                </Show>
-                
-                <div class={styles.selectedDevicesInfo}>
-                  {t('device_list.upload_target_count', { count: props.selectedDevices().length })}
-                </div>
-              </div>
-              
-              <div class={styles.modalFooter}>
-                <button 
-                  onClick={handleModalCancel}
-                  class={styles.cancelButton}
-                >
-                  {t('common.cancel')}
-                </button>
-                <button 
-                  onClick={handleModalUpload}
-                  class={styles.confirmUploadButton}
-                  disabled={modalUploadFiles().length === 0}
-                >
-                  {t('device_list.start_upload')}
-                </button>
-              </div>
-            </div>
-          </div>
-        </Show>
         
         {/* WebRTC 实时控制弹窗 */}
         <Show when={showWebRTCModal()}>

@@ -307,16 +307,6 @@
       "other": "{count} appareils sélectionnés"
     },
     "add_to_group_count": "Ajouter au groupe ({count})",
-    "upload_to_selected_devices": "Téléverser des fichiers vers les appareils sélectionnés",
-    "upload_path": "Chemin de téléversement :",
-    "drop_or_click": "Déposez des fichiers ici ou cliquez pour les sélectionner",
-    "upload_target_count": {
-      "one": "Le téléversement sera effectué vers {count} appareil",
-      "other": "Le téléversement sera effectué vers {count} appareils"
-    },
-    "start_upload": "Démarrer le téléversement",
-    "upload_request_sent": "Demande de téléversement envoyée",
-    "upload_failed": "Échec du téléversement du fichier",
     "websocket_not_connected": "Le WebSocket n’est pas connecté",
     "choose_script_first": "Sélectionnez d’abord un script",
     "script_started": "Script envoyé et démarré",
@@ -552,22 +542,7 @@
     },
     "dictionary_set_value": "Définir la valeur",
     "dictionary_send_queue": "Envoyer dans la file",
-    "dictionary_sending": "Envoi…",
-    "clipboard_title": "Presse-papiers",
-    "clipboard_type": "Type de données :",
-    "clipboard_content": "Contenu :",
-    "clipboard_required": "Saisissez le contenu",
-    "clipboard_plain_text": "Texte brut",
-    "clipboard_png": "Image PNG",
-    "clipboard_text_placeholder": "Saisissez le contenu textuel…",
-    "clipboard_image_placeholder": "Saisissez les données d’image en Base64…",
-    "clipboard_read": "Lire le presse-papiers",
-    "clipboard_reading": "Lecture…",
-    "clipboard_write": "Écrire dans le presse-papiers",
-    "clipboard_read_disabled": "La lecture du presse-papiers est uniquement disponible lorsque le contrôle synchronisé est désactivé",
-    "clipboard_read_title": "Lire le contenu du presse-papiers de l’appareil actuel",
-    "clipboard_read_failed": "Impossible de lire le presse-papiers",
-    "clipboard_write_failed": "Impossible d’écrire dans le presse-papiers"
+    "dictionary_sending": "Envoi…"
   },
   "files": {
     "invalid_response": "L’appareil a renvoyé des données de fichier non valides",
@@ -722,23 +697,6 @@
     "installed_delete_failed": "Installation réussie, mais impossible de supprimer le paquet : {msg}",
     "install_success": "Script de contrôle installé : {name}",
     "script_exists": "Le script « {name} » existe déjà"
-  },
-  "server_upload": {
-    "title": "Téléverser des fichiers vers le serveur",
-    "target_directory": "Répertoire cible",
-    "scripts_description": "Stocke les fichiers de script (.lua, etc.)",
-    "files_description": "Stocke les fichiers généraux",
-    "reports_description": "Stocke les fichiers de rapport",
-    "subdirectory": "Sous-répertoire (facultatif)",
-    "subdirectory_placeholder": "Exemple : sous-dossier/autre",
-    "selected_files": {
-      "one": "{count} fichier sélectionné",
-      "other": "{count} fichiers sélectionnés"
-    },
-    "upload_files": {
-      "one": "Téléverser {count} fichier",
-      "other": "Téléverser {count} fichiers"
-    }
   },
   "bind": {
     "title": "Association d’appareil",

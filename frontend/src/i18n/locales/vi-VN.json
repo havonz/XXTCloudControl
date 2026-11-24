@@ -307,16 +307,6 @@
       "other": "Đã chọn {count} thiết bị"
     },
     "add_to_group_count": "Thêm vào nhóm ({count})",
-    "upload_to_selected_devices": "Tải tệp lên thiết bị đã chọn",
-    "upload_path": "Đường dẫn tải lên:",
-    "drop_or_click": "Thả tệp vào đây hoặc bấm để chọn",
-    "upload_target_count": {
-      "one": "Sẽ tải lên {count} thiết bị",
-      "other": "Sẽ tải lên {count} thiết bị"
-    },
-    "start_upload": "Bắt đầu tải lên",
-    "upload_request_sent": "Đã gửi yêu cầu tải tệp lên",
-    "upload_failed": "Tải tệp lên thất bại",
     "websocket_not_connected": "WebSocket chưa kết nối",
     "choose_script_first": "Hãy chọn tập lệnh trước",
     "script_started": "Đã gửi và chạy tập lệnh",
@@ -552,22 +542,7 @@
     },
     "dictionary_set_value": "Đặt giá trị",
     "dictionary_send_queue": "Gửi vào hàng đợi",
-    "dictionary_sending": "Đang gửi...",
-    "clipboard_title": "Thao tác với bảng nhớ tạm",
-    "clipboard_type": "Loại dữ liệu:",
-    "clipboard_content": "Nội dung:",
-    "clipboard_required": "Nhập nội dung",
-    "clipboard_plain_text": "Văn bản thuần túy",
-    "clipboard_png": "Ảnh PNG",
-    "clipboard_text_placeholder": "Nhập nội dung văn bản...",
-    "clipboard_image_placeholder": "Nhập dữ liệu ảnh Base64...",
-    "clipboard_read": "Đọc bảng nhớ tạm",
-    "clipboard_reading": "Đang đọc...",
-    "clipboard_write": "Ghi vào bảng nhớ tạm",
-    "clipboard_read_disabled": "Chỉ có thể đọc bảng nhớ tạm khi tắt điều khiển đồng bộ",
-    "clipboard_read_title": "Đọc nội dung bảng nhớ tạm của thiết bị hiện tại",
-    "clipboard_read_failed": "Không thể đọc bảng nhớ tạm",
-    "clipboard_write_failed": "Không thể ghi vào bảng nhớ tạm"
+    "dictionary_sending": "Đang gửi..."
   },
   "files": {
     "invalid_response": "Thiết bị trả về dữ liệu tệp không hợp lệ",
@@ -722,23 +697,6 @@
     "installed_delete_failed": "Đã cài đặt nhưng không thể xóa gói: {msg}",
     "install_success": "Đã cài tập lệnh điều khiển: {name}",
     "script_exists": "Tập lệnh \"{name}\" đã tồn tại"
-  },
-  "server_upload": {
-    "title": "Tải tệp lên máy chủ",
-    "target_directory": "Thư mục đích",
-    "scripts_description": "Lưu tệp tập lệnh (.lua, v.v.)",
-    "files_description": "Lưu tệp thông thường",
-    "reports_description": "Lưu tệp báo cáo",
-    "subdirectory": "Thư mục con (tùy chọn)",
-    "subdirectory_placeholder": "Ví dụ: subfolder/another",
-    "selected_files": {
-      "one": "Đã chọn {count} tệp",
-      "other": "Đã chọn {count} tệp"
-    },
-    "upload_files": {
-      "one": "Tải lên {count} tệp",
-      "other": "Tải lên {count} tệp"
-    }
   },
   "bind": {
     "title": "Liên kết thiết bị",

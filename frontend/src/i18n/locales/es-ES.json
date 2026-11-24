@@ -307,16 +307,6 @@
       "other": "{count} dispositivos seleccionados"
     },
     "add_to_group_count": "Añadir al grupo ({count})",
-    "upload_to_selected_devices": "Subir archivos a los dispositivos seleccionados",
-    "upload_path": "Ruta de subida:",
-    "drop_or_click": "Arrastra archivos aquí o haz clic para seleccionarlos",
-    "upload_target_count": {
-      "one": "Se subirá a {count} dispositivo",
-      "other": "Se subirán a {count} dispositivos"
-    },
-    "start_upload": "Iniciar subida",
-    "upload_request_sent": "Solicitud de subida enviada",
-    "upload_failed": "Error al subir el archivo",
     "websocket_not_connected": "WebSocket no está conectado",
     "choose_script_first": "Selecciona primero un script",
     "script_started": "Script enviado e iniciado",
@@ -552,22 +542,7 @@
     },
     "dictionary_set_value": "Establecer valor",
     "dictionary_send_queue": "Enviar a la cola",
-    "dictionary_sending": "Enviando...",
-    "clipboard_title": "Operaciones del portapapeles",
-    "clipboard_type": "Tipo de datos:",
-    "clipboard_content": "Contenido:",
-    "clipboard_required": "Introduce contenido",
-    "clipboard_plain_text": "Texto sin formato",
-    "clipboard_png": "Imagen PNG",
-    "clipboard_text_placeholder": "Introduce el texto...",
-    "clipboard_image_placeholder": "Introduce los datos Base64 de la imagen...",
-    "clipboard_read": "Leer portapapeles",
-    "clipboard_reading": "Leyendo...",
-    "clipboard_write": "Escribir en el portapapeles",
-    "clipboard_read_disabled": "Solo se puede leer el portapapeles con el control sincronizado desactivado",
-    "clipboard_read_title": "Leer el portapapeles del dispositivo actual",
-    "clipboard_read_failed": "No se pudo leer el portapapeles",
-    "clipboard_write_failed": "No se pudo escribir en el portapapeles"
+    "dictionary_sending": "Enviando..."
   },
   "files": {
     "invalid_response": "El dispositivo devolvió datos de archivo no válidos",
@@ -722,23 +697,6 @@
     "installed_delete_failed": "Instalado, pero no se pudo eliminar el paquete: {msg}",
     "install_success": "Script de control instalado: {name}",
     "script_exists": "El script \"{name}\" ya existe"
-  },
-  "server_upload": {
-    "title": "Subir archivos al servidor",
-    "target_directory": "Carpeta de destino",
-    "scripts_description": "Almacena scripts (.lua, etc.)",
-    "files_description": "Almacena archivos generales",
-    "reports_description": "Almacena informes",
-    "subdirectory": "Subcarpeta (opcional)",
-    "subdirectory_placeholder": "Ejemplo: subcarpeta/otra",
-    "selected_files": {
-      "one": "{count} archivo seleccionado",
-      "other": "{count} archivos seleccionados"
-    },
-    "upload_files": {
-      "one": "Subir {count} archivo",
-      "other": "Subir {count} archivos"
-    }
   },
   "bind": {
     "title": "Vinculación de dispositivos",

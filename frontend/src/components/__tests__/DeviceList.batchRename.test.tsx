@@ -146,10 +146,8 @@ function mountDeviceList(options: MountOptions) {
             onDeviceSelect={onDeviceSelect}
             selectedDevices={selected as Accessor<Device[]>}
             onRefresh={() => {}}
-            onStartScript={() => {}}
             onStopScript={() => {}}
             onRespringDevices={() => {}}
-            onUploadFiles={async () => {}}
             onOpenFileBrowser={() => {}}
             webSocketService={webSocketService as unknown as WebSocketService}
             isLoading={false}
