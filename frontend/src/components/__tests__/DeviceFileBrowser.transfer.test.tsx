@@ -27,6 +27,7 @@ vi.mock('../SendToCloudModal', () => ({
 }));
 
 const file = (name: string, type: FileItem['type'] = 'file'): FileItem => ({ name, type, size: 20 });
+const connections: Record<string, symbol> = { 'device-a': Symbol('a'), 'device-b': Symbol('b') };
 
 function deferred<T>() {
   let resolve!: (value: T) => void;
@@ -64,15 +65,16 @@ describe('DeviceFileBrowser operation targets', () => {
     const [open, setOpen] = createSignal(true);
     const [entries, setEntries] = createSignal(files);
     const props = {
-      onListFiles: vi.fn(), onDeleteFile: vi.fn(), onCreateDirectory: vi.fn(),
-      onUploadFile: vi.fn(async () => {}), onDownloadFile: vi.fn(), onMoveFile: vi.fn(),
-      onMutateFiles: vi.fn(), onReadFile: vi.fn(), onSelectScript: vi.fn(),
+      onListFiles: vi.fn(), onCreateFile: vi.fn(async () => true),
+      onUploadFile: vi.fn(async () => {}), onDownloadFile: vi.fn(),
+      onMutateFiles: vi.fn<DeviceFileBrowserProps['onMutateFiles']>((_, ops) => ops.map(() => true)),
+      onReadFile: vi.fn(), onSelectScript: vi.fn(), serverConnected: true,
       ...overrides,
     };
     const host = document.createElement('div');
     document.body.append(host);
     dispose = render(() => <I18nProvider defaultLocale="en-US">
-      <DeviceFileBrowser {...props} deviceUdid={device()} deviceName={device()} isOpen={open()}
+      <DeviceFileBrowser {...props} deviceUdid={device()} deviceName={device()} deviceConnection={connections[device()]} isOpen={open()}
         onClose={() => setOpen(false)} selectedScript={null} files={entries()} isLoading={false} />
     </I18nProvider>, host);
     await vi.waitFor(() => expect(host.textContent).toContain(files[0].name));
@@ -169,7 +171,7 @@ describe('DeviceFileBrowser operation targets', () => {
   it('批量删除确认期间切换设备不会删除新设备的选择项', async () => {
     const pending = deferred<boolean>();
     feedback.confirm.mockReturnValueOnce(pending.promise);
-    const { setDevice, setEntries, props } = await mount([file('old.txt')]);
+    const { setDevice, setEntries, props } = await mount([file('old.txt ')]);
     button('common.select_mode').click();
     button('common.select_all').click();
     button('common.delete').click();
@@ -180,9 +182,39 @@ describe('DeviceFileBrowser operation targets', () => {
     pending.resolve(true);
     await vi.waitFor(() => expect(props.onMutateFiles).toHaveBeenCalledOnce());
     expect(props.onMutateFiles).toHaveBeenCalledWith('device-a', [
-      { type: 'file/delete', body: { path: '/lua/scripts/old.txt' } },
-    ]);
+      { type: 'file/delete', body: { path: '/lua/scripts/old.txt ' } },
+    ], connections['device-a']);
     expect(button('files.unselect_all')).toBeTruthy();
+  });
+
+  it('批量删除部分发出时，下次确认只包含没发出的文件', async () => {
+    const mutate = vi.fn<DeviceFileBrowserProps['onMutateFiles']>().mockReturnValueOnce([true, false]).mockReturnValueOnce([true]);
+    await mount([file('a.txt'), file('b.txt')], { onMutateFiles: mutate });
+    button('common.select_mode').click();
+    button('common.select_all').click();
+    button('common.delete').click();
+    await vi.waitFor(() => expect(mutate).toHaveBeenCalledTimes(1));
+    button('common.delete').click();
+    await vi.waitFor(() => expect(mutate).toHaveBeenCalledTimes(2));
+    expect(mutate.mock.calls[1][1]).toEqual([{ type: 'file/delete', body: { path: '/lua/scripts/b.txt' } }]);
+  });
+
+  it('批量删除确认期间有文件消失时，原确认失效，其余勾选可重新确认', async () => {
+    const first = deferred<boolean>();
+    feedback.confirm.mockReturnValueOnce(first.promise);
+    const { setEntries, props } = await mount([file('old.txt'), file('keep.txt')]);
+    button('common.select_mode').click();
+    button('common.select_all').click();
+    button('common.delete').click();
+    setEntries([file('keep.txt')]);
+    first.resolve(true);
+    await Promise.resolve();
+    expect(props.onMutateFiles).not.toHaveBeenCalled();
+
+    button('common.delete').click();
+    await vi.waitFor(() => expect(props.onMutateFiles).toHaveBeenCalledExactlyOnceWith('device-a', [
+      { type: 'file/delete', body: { path: '/lua/scripts/keep.txt' } },
+    ], connections['device-a']));
   });
 
   it('保留递归目录结构，导航不会改变后续目录扫描的起点', async () => {
@@ -237,9 +269,11 @@ describe('DeviceFileBrowser operation targets', () => {
     button('files.files_root').click();
     pending.resolve('created.txt');
     if (action === 'common.new_file') {
-      await vi.waitFor(() => expect(props.onUploadFile).toHaveBeenCalledWith('device-a', '/lua/scripts/created.txt', expect.any(File)));
+      await vi.waitFor(() => expect(props.onCreateFile).toHaveBeenCalledWith('device-a', '/lua/scripts', 'created.txt', connections['device-a']));
     } else {
-      await vi.waitFor(() => expect(props.onCreateDirectory).toHaveBeenCalledWith('device-a', '/lua/scripts/created.txt'));
+      await vi.waitFor(() => expect(props.onMutateFiles).toHaveBeenCalledWith('device-a', [
+        { type: 'file/put', body: { path: '/lua/scripts/created.txt', directory: true } },
+      ], connections['device-a']));
     }
   });
 
@@ -252,7 +286,9 @@ describe('DeviceFileBrowser operation targets', () => {
     setDevice('device-b');
     button('files.files_root').click();
     pending.resolve('renamed.txt');
-    await vi.waitFor(() => expect(props.onMoveFile).toHaveBeenCalledWith('device-a', '/lua/scripts/old.txt', '/lua/scripts/renamed.txt'));
+    await vi.waitFor(() => expect(props.onMutateFiles).toHaveBeenCalledWith('device-a', [
+      { type: 'file/move', body: { from: '/lua/scripts/old.txt', to: '/lua/scripts/renamed.txt' } },
+    ], connections['device-a']));
   });
 
   it('右键发送单个目录也使用固定目标，并阻止重复提交', async () => {
@@ -309,17 +345,17 @@ describe('DeviceFileBrowser operation targets', () => {
     await vi.waitFor(() => expect(upload).toHaveBeenCalledTimes(3));
   });
 
-  it.each(['./existing.lua', 'nested/../existing.lua', '../existing.lua', 'nested\\existing.lua', '.', '..'])('新建文件拒绝路径输入 %s，避免覆盖已有文件', async name => {
+  it.each(['./existing.lua', 'nested/../existing.lua', '../existing.lua', 'nested\\existing.lua', 'existing.lua\0suffix', '.', '..'])('新建文件拒绝路径输入 %s，避免覆盖已有文件', async name => {
     feedback.prompt.mockResolvedValueOnce(name);
     const { props } = await mount([file('existing.lua')]);
     button('common.new_file').click();
     await vi.waitFor(() => expect(feedback.alert).toHaveBeenCalledWith(translate('en-US', 'files.invalid_file_name')));
-    expect(props.onUploadFile).not.toHaveBeenCalled();
+    expect(props.onCreateFile).not.toHaveBeenCalled();
   });
 
-  it('新建文件仍会拦截当前目录中的同名文件', async () => {
+  it('设备确认重名时提示文件已存在', async () => {
     feedback.prompt.mockResolvedValueOnce('existing.lua');
-    const { props } = await mount([file('existing.lua')]);
+    const { props } = await mount([file('existing.lua')], { onCreateFile: vi.fn(async () => false) });
     button('common.new_file').click();
     await vi.waitFor(() => expect(feedback.alert).toHaveBeenCalledWith('File "existing.lua" already exists.'));
     expect(props.onUploadFile).not.toHaveBeenCalled();
@@ -329,22 +365,22 @@ describe('DeviceFileBrowser operation targets', () => {
     feedback.prompt.mockResolvedValueOnce(name);
     const { props } = await mount([file('existing.lua')]);
     button('common.new_file').click();
-    await vi.waitFor(() => expect(props.onUploadFile).toHaveBeenCalledWith('device-a', `/lua/scripts/${name}`, expect.any(File)));
+    await vi.waitFor(() => expect(props.onCreateFile).toHaveBeenCalledWith('device-a', '/lua/scripts', name, connections['device-a']));
     expect(feedback.alert).not.toHaveBeenCalled();
   });
 
   it('创建空文件失败会提示，成功回执后才刷新目录', async () => {
-    const pending = deferred<void>();
-    const upload = vi.fn().mockRejectedValueOnce(new Error('permission denied')).mockReturnValueOnce(pending.promise);
-    const { props } = await mount([file('existing.txt')], { onUploadFile: upload });
+    const pending = deferred<boolean>();
+    const create = vi.fn().mockRejectedValueOnce(new Error('permission denied')).mockReturnValueOnce(pending.promise);
+    const { props } = await mount([file('existing.txt')], { onCreateFile: create });
     feedback.prompt.mockResolvedValue('created.txt');
     button('common.new_file').click();
-    await vi.waitFor(() => expect(feedback.showError).toHaveBeenCalledWith('Upload failed: permission denied'));
+    await vi.waitFor(() => expect(feedback.showError).toHaveBeenCalledWith('Create failed: permission denied'));
     expect(props.onListFiles).toHaveBeenCalledOnce();
     button('common.new_file').click();
-    await vi.waitFor(() => expect(upload).toHaveBeenCalledTimes(2));
+    await vi.waitFor(() => expect(create).toHaveBeenCalledTimes(2));
     expect(props.onListFiles).toHaveBeenCalledOnce();
-    pending.resolve();
+    pending.resolve(true);
     await vi.waitFor(() => expect(props.onListFiles).toHaveBeenCalledTimes(2));
   });
 

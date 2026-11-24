@@ -728,6 +728,14 @@ curl -L -o out.bin \
 }
 ```
 
+#### 新建空文件
+
+设备在 `app/state.body.cloudControl.features.exclusiveFileCreate` 声明支持后，控制端可发送 `file/put`，命令体为 `{"path":"/res/notes.txt","createOnly":true}`。父目录须已存在，命令省略 `data`。设备在一次文件系统操作中创建空文件，成功时返回 `body.created = true`。同名条目已存在时返回 `false` 并保留其内容。其他错误沿用 `error`。
+
+管理面板对未声明该能力的设备沿用旧协议。确认文件名后读取一次目标目录，兼容早期 XXTouch 客户端以 `{}` 表示空目录的成功回执。名称已存在或目录读取失败时停止写入。查完目录和写入之间仍有并发覆盖的可能。
+
+若名称仅在 Unicode 写法上不同（NFC 相同），旧客户端无法确认两者能否共存，面板会提示换名或更新设备上的 XXTouch。更新后由目标文件系统直接判断，在 iOS 10.3.0 至 10.3.2 的 APFS 上也可以创建系统允许共存的两种写法。[Apple 文件系统说明](https://developer.apple.com/library/archive/documentation/FileManagement/Conceptual/APFS_Guide/FAQ/FAQ.html)
+
 #### 创建目录
 ```json
 {

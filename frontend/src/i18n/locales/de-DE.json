@@ -35,6 +35,7 @@
     "none": "Keine",
     "paste": "Einfügen",
     "refresh": "Aktualisieren",
+    "retry": "Erneut versuchen",
     "rename": "Umbenennen",
     "save": "Speichern",
     "select": "Auswählen",
@@ -637,6 +638,7 @@
     "read_failed": "Lesen fehlgeschlagen: {msg}",
     "save_failed": "Speichern fehlgeschlagen: {msg}",
     "connection_changed": "Das Gerät hat sich neu verbunden. Kopiere die Änderungen, die du behalten möchtest, und öffne die Datei erneut.",
+    "target_changed": "Das Gerät hat sich neu verbunden. Starte den Vorgang erneut.",
     "open_failed": "Öffnen fehlgeschlagen: {msg}",
     "upload_failed": "Hochladen fehlgeschlagen: {msg}",
     "upload_item_failed": "{name} konnte nicht hochgeladen werden: {msg}",
@@ -667,6 +669,7 @@
     "new_file_prompt": "Dateinamen eingeben",
     "invalid_file_name": "Der Dateiname darf weder / noch \\ enthalten und nicht „.“ oder „..“ sein.",
     "exists": "Die Datei „{name}“ ist bereits vorhanden.",
+    "similar_name": "XXTouch auf diesem Gerät erkennt diesen Namen und „{name}“ möglicherweise als dieselbe Datei. Wähle einen anderen Namen oder aktualisiere XXTouch auf dem Gerät und versuche es erneut.",
     "edit_title": "Bearbeiten: {name}",
     "preview": "Vorschau",
     "selected_files": {

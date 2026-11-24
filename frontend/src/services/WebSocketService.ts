@@ -2,7 +2,7 @@ import { AuthService } from './AuthService';
 import { debugLog } from '../utils/debugLogger';
 import type { RemoteWheelSettings } from '../utils/remoteWheel';
 import { getCurrentLocale, translate } from '../i18n';
-import { localizeApiError } from '../utils/apiError';
+import { localizeApiError, type ApiErrorTranslator } from '../utils/apiError';
 
 export type ConnectionStatus = 'connecting' | 'connected' | 'disconnected';
 export type AuthFailureKind = 'authentication' | 'connection';
@@ -44,9 +44,16 @@ export type DeviceFileMutation =
   | { type: 'file/delete' | 'file/put'; body: { path: string; directory?: boolean } }
   | { type: 'file/move' | 'file/copy'; body: { from: string; to: string } };
 
-export class DeviceDisconnectedError extends Error {
+// 临时提示直接读取 message；常驻提示可在切换语言后重新格式化同一个错误。
+export class WebSocketCommandError extends Error {
+  constructor(readonly format: (t: ApiErrorTranslator) => string) {
+    super(format(serviceText));
+  }
+}
+
+export class DeviceDisconnectedError extends WebSocketCommandError {
   constructor(readonly deviceUdid: string, messageKey = 'websocket.device_disconnected') {
-    super(serviceText(messageKey));
+    super(t => t(messageKey));
     this.name = 'DeviceDisconnectedError';
   }
 }
@@ -189,7 +196,7 @@ export class WebSocketService {
       this.ws.onclose = (event) => {
 
         this.notifyStatusChange('disconnected');
-        this.rejectPendingRequests(new Error(serviceText('websocket.disconnected')));
+        this.rejectPendingRequests(new WebSocketCommandError(t => t('websocket.disconnected')));
         
         // 如果在认证期间被关闭，认为是密码错误或连接被拒绝
         if (this.isAuthenticating) {
@@ -225,7 +232,7 @@ export class WebSocketService {
       this.ws.onerror = (error) => {
         console.error('WebSocket 错误:', error);
         this.notifyStatusChange('disconnected');
-        this.rejectPendingRequests(new Error(serviceText('websocket.connection_error')));
+        this.rejectPendingRequests(new WebSocketCommandError(t => t('websocket.connection_error')));
         
         if (this.isAuthenticating) {
           this.clearAuthTimeout();
@@ -240,7 +247,7 @@ export class WebSocketService {
     } catch (error) {
       console.error('WebSocket 连接失败:', error);
       this.notifyStatusChange('disconnected');
-      this.rejectPendingRequests(new Error(serviceText('websocket.connection_failed')));
+      this.rejectPendingRequests(new WebSocketCommandError(t => t('websocket.connection_failed')));
       if (this.isAuthenticating) {
         this.clearAuthTimeout();
         this.isAuthenticating = false;
@@ -262,7 +269,7 @@ export class WebSocketService {
     this.authAttemptToken++;
     this.clearAuthTimeout();
     this.isAuthenticating = false;
-    this.rejectPendingRequests(new Error(serviceText('websocket.disconnected')));
+    this.rejectPendingRequests(new WebSocketCommandError(t => t('websocket.disconnected')));
     if (this.ws) {
       this.ws.close(1000, 'User disconnected');
       this.ws = null;
@@ -468,25 +475,28 @@ export class WebSocketService {
     });
   }
 
-  /**
-   * 发送命令并等待响应（基于 requestId 匹配）
-   * @param deviceUdids 目标设备列表
-   * @param commandType 命令类型，如 'file/list', 'script/run' 等
-   * @param body 命令参数
-   * @param deadline 超时毫秒数，或由整批命令共用的等待信号
-   * @returns Promise 解析为响应消息
-   */
-  async sendCommandAsync(
+  sendCommandAsync(
     deviceUdids: string[],
     commandType: string,
     body?: any,
-    deadline: number | AbortSignal = 10000
+    deadline: number | AbortSignal = 10000,
   ): Promise<any> {
-    if (!this.ws || this.ws.readyState !== WebSocket.OPEN || !this.password) {
-      throw new Error(serviceText('websocket.not_connected'));
-    }
+    return this.submitCommand(deviceUdids, commandType, body, deadline).reply;
+  }
 
-    return new Promise((resolve, reject) => {
+  // 消息一旦发出，即使收不到设备回执，也不能当作未发送再试一次。
+  submitCommand(
+    deviceUdids: string[],
+    commandType: string,
+    body?: any,
+    deadline: number | AbortSignal = 10000,
+  ): { sent: boolean; reply: Promise<any> } {
+    let sent = false;
+    const reply = new Promise<any>((resolve, reject) => {
+      if (!this.ws || this.ws.readyState !== WebSocket.OPEN || !this.password) {
+        reject(new WebSocketCommandError(t => t('websocket.not_connected')));
+        return;
+      }
       const deviceSessions = new Map<string, number | undefined>();
       let pinned: Record<string, number> | undefined;
       for (const udid of deviceUdids) {
@@ -510,13 +520,13 @@ export class WebSocketService {
 
       const requestId = message.body?.requestId;
       if (!requestId) {
-        reject(new Error(serviceText('websocket.request_id_failed')));
+        reject(new WebSocketCommandError(t => t('websocket.request_id_failed')));
         return;
       }
 
       const expire = () => {
         this.pendingRequestsById.delete(requestId);
-        reject(typeof deadline === 'number' ? new Error(serviceText('websocket.command_timeout', { command: commandType })) : deadline.reason);
+        reject(typeof deadline === 'number' ? new WebSocketCommandError(t => t('websocket.command_timeout', { command: commandType })) : deadline.reason);
       };
       let stopWaiting: () => void;
       if (typeof deadline === 'number') {
@@ -540,13 +550,14 @@ export class WebSocketService {
         deviceSessions,
       });
 
-      // 发送消息
-      if (!this.send(message)) {
+      sent = this.send(message);
+      if (!sent) {
         stopWaiting();
         this.pendingRequestsById.delete(requestId);
-        reject(new Error(serviceText('websocket.send_failed')));
+        reject(new WebSocketCommandError(t => t('websocket.send_failed')));
       }
     });
+    return { sent, reply };
   }
 
   async startScript(deviceUdids: string[], scriptName: string): Promise<void> {
@@ -604,7 +615,7 @@ export class WebSocketService {
       return;
     }
 
-    if (!filePath || !filePath.trim()) {
+    if (!filePath) {
       console.error('未指定文件路径，无法上传文件');
       return;
     }
@@ -616,7 +627,7 @@ export class WebSocketService {
 
     this.sendDeviceCommand(deviceUdids, 'file/put', {
       body: {
-        path: filePath.trim(),
+        path: filePath,
         data: fileData,
       },
       missingPasswordMessage: '未设置密码，无法上传文件',
@@ -628,7 +639,7 @@ export class WebSocketService {
   // 列出文件目录
   async listFiles(deviceUdid: string, path: string): Promise<void> {
     this.sendDeviceCommand([deviceUdid], 'file/list', {
-      body: { path: path.trim() },
+      body: { path },
       requireOpenConnection: true,
       missingDevicesMessage: '未选择设备，无法获取文件列表',
       errorMessage: '获取文件列表失败:',
@@ -638,13 +649,21 @@ export class WebSocketService {
   // 列出文件目录 (Promise 版本，用于递归扫描)
   // 使用 sendCommandAsync 实现精确的 requestId 匹配
   async listFilesAsync(deviceUdid: string, path: string): Promise<DeviceFileEntry[]> {
-    const response = await this.sendCommandAsync([deviceUdid], 'file/list', { path: path.trim() });
-    if (response.error) {
-      throw new Error(localizeApiError(response, serviceText, serviceText('files.invalid_response')).message);
+    const device = this.devices[this.getDeviceIndex(deviceUdid)];
+    // 目录条目中的空格属于名称，列表和后续操作须使用同一条路径。
+    const response = await this.sendCommandAsync([deviceUdid], 'file/list', { path });
+    if (response.error || response.errorCode) {
+      const { error, errorCode, errorParams } = response;
+      throw new WebSocketCommandError(t => localizeApiError({ error, errorCode, errorParams }, t, t('files.invalid_response')).message);
+    }
+    // 早期 XXTouch 代理上报固定的 X.X.T. 标记，并将空的 Lua 文件列表编码为 {}。
+    if (device?.app?.license === 'X.X.T.' && !device.cloudControl
+      && this.isStructuredObject(response.body) && Object.keys(response.body).length === 0) {
+      return [];
     }
     // 读取失败不能伪装成空目录，否则递归发送会漏掉文件却报告成功。
     if (!Array.isArray(response.body) || response.body.some((entry: any) => !entry || typeof entry.name !== 'string')) {
-      throw new Error(serviceText('files.invalid_response'));
+      throw new WebSocketCommandError(t => t('files.invalid_response'));
     }
     return response.body.map((entry: any) => ({
       ...entry,
@@ -653,8 +672,8 @@ export class WebSocketService {
   }
 
   async getFileAsync(deviceUdid: string, path: string): Promise<string> {
-    const response = await this.sendCommandAsync([deviceUdid], 'file/get', { path: path.trim() });
-    if (response.error) {
+    const response = await this.sendCommandAsync([deviceUdid], 'file/get', { path });
+    if (response.error || response.errorCode) {
       throw new Error(localizeApiError(response, serviceText, serviceText('files.invalid_response')).message);
     }
     if (typeof response.body !== 'string') {
@@ -664,16 +683,47 @@ export class WebSocketService {
   }
 
   async putFileAsync(deviceUdid: string, path: string, data: string): Promise<void> {
-    const response = await this.sendCommandAsync([deviceUdid], 'file/put', { path: path.trim(), data });
-    if (response.error) {
+    const response = await this.sendCommandAsync([deviceUdid], 'file/put', { path, data });
+    if (response.error || response.errorCode) {
       throw new Error(localizeApiError(response, serviceText, serviceText('transfer.upload_failed')).message);
     }
+  }
+
+  async createEmptyFileAsync(deviceUdid: string, directory: string, name: string, openedOn: symbol | undefined): Promise<boolean> {
+    if (this.getConnectionStatus() !== 'connected') throw new Error(serviceText('websocket.not_connected'));
+    const current = this.getDeviceConnectionId(deviceUdid);
+    if (!current) throw new Error(serviceText('error.device.offline'));
+    if (current !== openedOn) throw new Error(serviceText('files.target_changed'));
+
+    const path = directory.endsWith('/') ? directory + name : directory + '/' + name;
+    const device = this.devices[this.getDeviceIndex(deviceUdid)];
+    if (device.cloudControl?.features?.exclusiveFileCreate === true) {
+      // 不附 data，即使旧客户端意外收到此命令，也不会把它当成覆盖写入。
+      const response = await this.sendCommandAsync([deviceUdid], 'file/put', { path, createOnly: true });
+      if (response.error || response.errorCode) throw new Error(localizeApiError(response, serviceText, serviceText('transfer.upload_failed')).message);
+      if (typeof response.body?.created !== 'boolean') throw new Error(serviceText('files.invalid_response'));
+      return response.body.created;
+    }
+
+    // 旧设备的 file/put 会截断已有文件，提交时只读取一次原目录，不使用弹窗打开时的名单。
+    const files = await this.listFilesAsync(deviceUdid, directory);
+    if (this.getDeviceConnectionId(deviceUdid) !== openedOn) throw new Error(serviceText('files.target_changed'));
+    const comparisonName = name.normalize('NFC');
+    let similarName: string | undefined;
+    for (const file of files) {
+      if (file.name === name) return false;
+      if (file.name.normalize('NFC') === comparisonName) similarName = file.name;
+    }
+    // 旧协议无法确认两种写法是否指向同一文件，直接写入可能清空已有文件。
+    if (similarName !== undefined) throw new Error(serviceText('files.similar_name', { name: similarName }));
+    await this.putFileAsync(deviceUdid, path, '');
+    return true;
   }
 
   // 删除文件
   async deleteFile(deviceUdid: string, path: string): Promise<void> {
     this.sendDeviceCommand([deviceUdid], 'file/delete', {
-      body: { path: path.trim() },
+      body: { path },
       requireOpenConnection: true,
       missingDevicesMessage: '未选择设备，无法删除文件',
       errorMessage: '删除文件失败:',
@@ -684,7 +734,7 @@ export class WebSocketService {
   async createDirectory(deviceUdid: string, path: string): Promise<void> {
     this.sendDeviceCommand([deviceUdid], 'file/put', {
       body: {
-        path: path.trim(),
+        path,
         directory: true,
       },
       requireOpenConnection: true,
@@ -696,7 +746,7 @@ export class WebSocketService {
   // 下载文件
   async downloadFile(udid: string, path: string): Promise<void> {
     this.sendDeviceCommand([udid], 'file/get', {
-      body: { path: path.trim() },
+      body: { path },
       missingPasswordMessage: '未设置密码，无法下载文件',
       missingDevicesMessage: '未选择设备，无法下载文件',
       errorMessage: '下载文件失败:',
@@ -707,8 +757,8 @@ export class WebSocketService {
   async moveFile(deviceUdid: string, fromPath: string, toPath: string): Promise<void> {
     this.sendDeviceCommand([deviceUdid], 'file/move', {
       body: {
-        from: fromPath.trim(),
-        to: toPath.trim(),
+        from: fromPath,
+        to: toPath,
       },
       requireOpenConnection: true,
       missingDevicesMessage: '未选择设备，无法移动文件',
@@ -720,8 +770,8 @@ export class WebSocketService {
   async copyFile(deviceUdid: string, fromPath: string, toPath: string): Promise<void> {
     this.sendDeviceCommand([deviceUdid], 'file/copy', {
       body: {
-        from: fromPath.trim(),
-        to: toPath.trim(),
+        from: fromPath,
+        to: toPath,
       },
       requireOpenConnection: true,
       missingDevicesMessage: '未选择设备，无法复制文件',
@@ -732,7 +782,7 @@ export class WebSocketService {
   // 读取文本文件内容
   async readFile(deviceUdid: string, path: string): Promise<void> {
     this.sendDeviceCommand([deviceUdid], 'file/get', {
-      body: { path: path.trim() },
+      body: { path },
       requireOpenConnection: true,
       missingDevicesMessage: '未选择设备，无法读取文件',
       errorMessage: '读取文件失败:',

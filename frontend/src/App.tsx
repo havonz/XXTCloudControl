@@ -1,7 +1,7 @@
 import { Component, createSignal, onCleanup, createMemo, createEffect, lazy, Show } from 'solid-js';
 import { Portal } from 'solid-js/web';
 import { useToast } from './components/ToastContext';
-import { WebSocketService, DeviceDisconnectedError, type Device, type DeviceFileEntry, type DeviceFileMutation } from './services/WebSocketService';
+import { WebSocketService, WebSocketCommandError, DeviceDisconnectedError, type Device, type DeviceFileEntry, type DeviceFileMutation } from './services/WebSocketService';
 import { AuthService, LoginCredentials } from './services/AuthService';
 import { createGroupStore } from './services/GroupStore';
 import { createDeviceSelectionCoordinator } from './services/DeviceSelectionCoordinator';
@@ -97,11 +97,19 @@ const App: Component = () => {
   const [fileBrowserOpen, setFileBrowserOpen] = createSignal(false);
   const fileBrowserActivated = createMemo<boolean>(opened => opened || fileBrowserOpen(), false);
   const [fileBrowserDevice, setFileBrowserDevice] = createSignal<{udid: string, name: string} | null>(null);
-  const [fileList, setFileList] = createSignal<DeviceFileEntry[]>([]);
+  const [serverConnected, setServerConnected] = createSignal(false);
+  const [fileList, setFileList] = createSignal<DeviceFileEntry[] | null>(null);
   let fileListRequest = 0;
-  let fileBrowserDirectory: { path: string; connection?: symbol } | null = null;
+  let fileBrowserPath: string | null = null;
+  const [fileBrowserConnection, setFileBrowserConnection] = createSignal<symbol>();
   let fileMutationRefreshTimer: ReturnType<typeof setTimeout> | undefined;
-  const [isLoadingFiles, setIsLoadingFiles] = createSignal(false);
+  const [fileListStatus, setFileListStatus] = createSignal<{ loading: boolean; error?: Error }>({ loading: false });
+  const fileListError = createMemo(() => {
+    const error = fileListStatus().error;
+    if (!error) return;
+    const reason = error instanceof WebSocketCommandError ? error.format(t) : error.message;
+    return t('files.load_failed', { msg: reason });
+  });
   
   // Mobile UI state
   const [isMobileMenuOpen, setIsMobileMenuOpen] = createSignal(false);
@@ -530,13 +538,17 @@ const App: Component = () => {
       // 创建 WebSocket 服务实例
       const connection = new WebSocketService(wsUrl, actualPassword);
       wsService = connection;
+      connection.onStatusChange(status => {
+        if (!disposed && wsService === connection && status !== 'connected') setServerConnected(false);
+      });
       
       // 监听认证结果
       wsService.onAuthResult((success, error, failure) => {
+        if (disposed || wsService !== connection) return;
+        setServerConnected(success);
         setIsConnecting(false);
         
         if (success) {
-          if (fileBrowserDirectory) fileBrowserDirectory.connection = undefined;
           // 先写入 AuthService，避免依赖 isAuthenticated 的 effect 先触发导致 HTTP 请求缺少签名
           authService.setAuthenticated(true, { ...credentials, password: actualPassword });
           setIsAuthenticated(true);
@@ -566,6 +578,10 @@ const App: Component = () => {
             const passwordHash = authServiceInstance.hmacSHA256("XXTouch", credentials.password);
             localStorage.setItem('xxt_password_hash', passwordHash);
           }
+          const browserUdid = fileBrowserDevice()?.udid;
+          if (fileBrowserPath !== null && browserUdid && fileBrowserOpen()) {
+            void handleListFiles(browserUdid, fileBrowserPath);
+          }
         } else {
           setIsAuthenticated(false);
           handleCloseFileBrowser();
@@ -585,11 +601,11 @@ const App: Component = () => {
         if (disposed || wsService !== connection) return;
         setDevices(deviceList);
         const browserUdid = fileBrowserDevice()?.udid;
-        if (fileBrowserDirectory && browserUdid && fileBrowserOpen()) {
+        if (fileBrowserPath !== null && browserUdid && fileBrowserOpen()) {
           const active = connection.getDeviceConnectionId(browserUdid);
-          if (active && active !== fileBrowserDirectory.connection) {
+          if (active && active !== fileBrowserConnection()) {
             // 新连接可能使用另一工作目录，只重新读取当前视图。
-            void handleListFiles(browserUdid, fileBrowserDirectory.path);
+            void handleListFiles(browserUdid, fileBrowserPath);
           }
         }
         const currentSelected = selectedDevices();
@@ -660,8 +676,8 @@ const App: Component = () => {
             
             // 只在上传到设备完成时刷新文件列表（设备文件有变化）
             // 下载时不需要刷新（设备文件没有变化）
-            if (message.type === 'transfer/fetch/complete' && fileBrowserDirectory && fileBrowserOpen() && fileBrowserDevice()?.udid === message.udid) {
-              handleListFiles(message.udid, fileBrowserDirectory.path);
+            if (message.type === 'transfer/fetch/complete' && fileBrowserPath !== null && fileBrowserOpen() && fileBrowserDevice()?.udid === message.udid) {
+              handleListFiles(message.udid, fileBrowserPath);
             }
           }
         }
@@ -827,20 +843,22 @@ const App: Component = () => {
 
   const handleOpenFileBrowser = (deviceUdid: string, deviceName: string) => {
     fileListRequest++;
-    fileBrowserDirectory = null;
-    setFileList([]);
-    setIsLoadingFiles(false);
+    fileBrowserPath = null;
+    setFileBrowserConnection(undefined);
+    setFileList(null);
+    setFileListStatus({ loading: false });
     setFileBrowserDevice({ udid: deviceUdid, name: deviceName });
     setFileBrowserOpen(true);
   };
 
   const handleCloseFileBrowser = () => {
     fileListRequest++;
-    fileBrowserDirectory = null;
+    fileBrowserPath = null;
+    setFileBrowserConnection(undefined);
     setFileBrowserOpen(false);
     setFileBrowserDevice(null);
-    setFileList([]);
-    setIsLoadingFiles(false);
+    setFileList(null);
+    setFileListStatus({ loading: false });
   };
 
   const handleListFiles = async (deviceUdid: string, path: string, keepContents = false) => {
@@ -849,23 +867,26 @@ const App: Component = () => {
     const connection = wsService;
     const request = ++fileListRequest;
     const deviceConnection = connection?.getDeviceConnectionId(deviceUdid);
-    fileBrowserDirectory = { path, connection: deviceConnection };
-    if (!keepContents) setFileList([]);
-    setIsLoadingFiles(true);
+    fileBrowserPath = path;
+    // 网页断线时只能知道设备暂时不可达，仍须保留剪贴板所属的最后一次已确认连接。
+    if (deviceConnection) setFileBrowserConnection(deviceConnection);
+    setFileListStatus({ loading: true });
+    if (!keepContents) setFileList(null);
     const isCurrentRequest = () => !disposed && wsService === connection && request === fileListRequest
       && fileBrowserOpen() && fileBrowserDevice()?.udid === deviceUdid;
     try {
-      if (!connection || connection.getConnectionStatus() !== 'connected') throw new Error(t('websocket.not_connected'));
-      if (!deviceConnection) throw new Error(t('error.device.offline'));
+      if (!connection || connection.getConnectionStatus() !== 'connected') throw new WebSocketCommandError(t => t('websocket.not_connected'));
+      if (!deviceConnection) throw new WebSocketCommandError(t => t('error.device.offline'));
       const files = await connection.listFilesAsync(deviceUdid, path);
       // 后台扫描和旧目录请求只交付自己的调用方，不能更新当前浏览视图。
-      if (isCurrentRequest()) setFileList(files);
+      if (isCurrentRequest()) {
+        setFileList(files);
+        setFileListStatus({ loading: false });
+      }
     } catch (error) {
       if (isCurrentRequest()) {
-        toast.showError(t('files.load_failed', { msg: error instanceof Error ? error.message : String(error) }));
+        setFileListStatus({ loading: false, error: error instanceof Error ? error : new Error(String(error)) });
       }
-    } finally {
-      if (isCurrentRequest()) setIsLoadingFiles(false);
     }
   };
 
@@ -874,75 +895,86 @@ const App: Component = () => {
     return wsService.listFilesAsync(deviceUdid, path);
   };
 
-  const handleFileMutations = async (
+  const handleFileMutations = (
     deviceUdid: string,
     operations: DeviceFileMutation[],
-  ) => {
+    openedOn: symbol | undefined,
+  ): boolean[] => {
     const connection = wsService;
     if (!connection || connection.getConnectionStatus() !== 'connected') {
       toast.showError(t('websocket.not_connected'));
-      return;
+      return [];
     }
     const deviceConnection = connection.getDeviceConnectionId(deviceUdid);
     if (!deviceConnection) {
       toast.showError(t('error.device.offline'));
-      return;
+      return [];
+    }
+    if (deviceConnection !== openedOn) {
+      toast.showError(t('files.target_changed'));
+      return [];
     }
     let interruption: string | undefined;
     const batch = new AbortController();
     // 设备逐项执行已入队的操作，五分钟从本批最后一次有效回执起算。
     const expire = () => batch.abort();
     let idleTimer = setTimeout(expire, FILE_MUTATION_IDLE_TIMEOUT);
-    await Promise.all(operations.map(async ({ type, body }) => {
+    const commands = operations.map(({ type, body }) => connection.submitCommand([deviceUdid], type, body, batch.signal));
+    const pending = commands.map(async ({ sent, reply }, index) => {
       try {
-        const response = await connection.sendCommandAsync([deviceUdid], type, body, batch.signal);
+        const response = await reply;
         clearTimeout(idleTimer);
         idleTimer = setTimeout(expire, FILE_MUTATION_IDLE_TIMEOUT);
-        if (response.error) {
+        if (response.error || response.errorCode) {
           throw new Error(localizeApiError(response, t, t('common.failed')).message);
         }
       } catch (error) {
         if (error instanceof DeviceDisconnectedError) {
           interruption = error.message;
-        } else if (batch.signal.aborted || connection.getConnectionStatus() !== 'connected') {
+        } else if (sent && (batch.signal.aborted || connection.getConnectionStatus() !== 'connected')) {
           interruption = t('websocket.operation_unconfirmed');
         } else if (!disposed && wsService === connection) {
+          const { body } = operations[index];
           const path = 'path' in body ? body.path : body.to;
           toast.showError(`${path}: ${error instanceof Error ? error.message : String(error)}`);
         }
       }
-    }));
-    clearTimeout(idleTimer);
-    if (interruption) {
-      if (!disposed && wsService === connection) {
-        toast.showError(interruption);
-      }
-      if (!batch.signal.aborted) return;
-    }
-
-    if (disposed || wsService !== connection || !fileBrowserDirectory
-      || !fileBrowserOpen() || fileBrowserDevice()?.udid !== deviceUdid) return;
-    const directory = fileBrowserDirectory.path;
-    if (!operations.some(({ body }) => {
-      const paths = 'path' in body ? [body.path] : [body.from, body.to];
-      return paths.some(path => {
-        const normalized = '/' + path.replace(/^\/+|\/+$/g, '');
-        // mkdir_p 会连同缺失的父目录一起创建，当前目录也可能新增一级条目。
-        if ('path' in body && body.directory && normalized.startsWith(directory === '/' ? '/' : directory + '/')) return true;
-        return (normalized.slice(0, normalized.lastIndexOf('/')) || '/') === directory;
-      });
-    })) return;
-
-    if (fileMutationRefreshTimer === undefined) {
-      const request = fileListRequest;
-      fileMutationRefreshTimer = setTimeout(() => {
-        fileMutationRefreshTimer = undefined;
-        if (!disposed && wsService === connection && connection.getDeviceConnectionId(deviceUdid) === deviceConnection
-          && request === fileListRequest && fileBrowserOpen() && fileBrowserDevice()?.udid === deviceUdid) {
-          void handleListFiles(deviceUdid, directory, true);
+    });
+    void Promise.all(pending).then(() => {
+      clearTimeout(idleTimer);
+      if (interruption) {
+        if (!disposed && wsService === connection) {
+          toast.showError(interruption);
         }
-      }, 50);
-    }
+        if (!batch.signal.aborted) return;
+      }
+
+      if (disposed || wsService !== connection || fileBrowserPath === null
+        || !fileBrowserOpen() || fileBrowserDevice()?.udid !== deviceUdid) return;
+      const directory = fileBrowserPath;
+      if (!operations.some(({ body }, index) => {
+        if (!commands[index].sent) return false;
+        const paths = 'path' in body ? [body.path] : [body.from, body.to];
+        return paths.some(path => {
+          const normalized = '/' + path.replace(/^\/+|\/+$/g, '');
+          // mkdir_p 会连同缺失的父目录一起创建，当前目录也可能新增一级条目。
+          if ('path' in body && body.directory && normalized.startsWith(directory === '/' ? '/' : directory + '/')) return true;
+          return (normalized.slice(0, normalized.lastIndexOf('/')) || '/') === directory;
+        });
+      })) return;
+
+      if (fileMutationRefreshTimer === undefined) {
+        const request = fileListRequest;
+        fileMutationRefreshTimer = setTimeout(() => {
+          fileMutationRefreshTimer = undefined;
+          if (!disposed && wsService === connection && connection.getDeviceConnectionId(deviceUdid) === deviceConnection
+            && request === fileListRequest && fileBrowserOpen() && fileBrowserDevice()?.udid === deviceUdid) {
+            void handleListFiles(deviceUdid, directory, true);
+          }
+        }, 50);
+      }
+    });
+    return commands.map(({ sent }) => sent);
   };
 
   const handleUploadSingleFile = async (deviceUdid: string, path: string, file: File, openedOn?: symbol) => {
@@ -1366,23 +1398,27 @@ const App: Component = () => {
           <DeviceFileBrowser
             deviceUdid={fileBrowserDevice()?.udid || ''}
             deviceName={fileBrowserDevice()?.name || ''}
+            deviceConnection={fileBrowserConnection()}
+            serverConnected={serverConnected()}
             isOpen={fileBrowserOpen()}
             onClose={handleCloseFileBrowser}
             onListFiles={handleListFiles}
             onListFilesAsync={handleListFilesAsync}
-            onDeleteFile={(deviceUdid, path) => handleFileMutations(deviceUdid, [{ type: 'file/delete', body: { path: path.trim() } }])}
-            onCreateDirectory={(deviceUdid, path) => handleFileMutations(deviceUdid, [{ type: 'file/put', body: { path: path.trim(), directory: true } }])}
+            onCreateFile={async (deviceUdid, directory, name, openedOn) => {
+              if (!wsService) throw new Error(t('websocket.not_connected'));
+              return wsService.createEmptyFileAsync(deviceUdid, directory, name, openedOn);
+            }}
             onUploadFile={handleUploadSingleFile}
             onUploadLargeFile={handleUploadLargeFile}
             onDownloadFile={handleDownloadFile}
             onDownloadLargeFile={handleDownloadLargeFile}
-            onMoveFile={(deviceUdid, from, to) => handleFileMutations(deviceUdid, [{ type: 'file/move', body: { from: from.trim(), to: to.trim() } }])}
             onMutateFiles={handleFileMutations}
             onReadFile={handleReadFile}
             onSelectScript={handleSelectScript}
             selectedScript={fileBrowserSelectedScript()}
             files={fileList()}
-            isLoading={isLoadingFiles()}
+            isLoading={fileListStatus().loading}
+            listError={fileListError()}
             onPullFileFromDevice={handlePullFileFromDevice}
           />
         </AsyncBoundary>

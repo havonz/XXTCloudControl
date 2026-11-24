@@ -12,6 +12,12 @@ local json = require('cjson.safe')
 local lfs = require('lfs')
 local path_manager = require('path')
 local noexecute = require('no_os_execute')
+local has_unix, unix = pcall(require, 'unix')
+local exclusive_create_flags
+if has_unix and type(unix) == 'table' and unix.open and unix.close and unix.fchown
+    and unix.O_WRONLY and unix.O_CREAT and unix.O_EXCL and unix.EEXIST then
+    exclusive_create_flags = unix.O_WRONLY + unix.O_CREAT + unix.O_EXCL
+end
 
 local XXT_PKG_TYPE = XXT_PKG_TYPE
 
@@ -721,6 +727,7 @@ local _message_switcher = {
                     httpRequestBinStreamResponse = true,
                     transferFetch = true,
                     transferSend = true,
+                    exclusiveFileCreate = exclusive_create_flags ~= nil,
                     debugTunnel = true,
                     globalHardwareKeyboard = supports_global_hardware_keyboard(),
                 },
@@ -1085,6 +1092,32 @@ local _message_switcher = {
         else
             msgtab.error = msgtab.type .. ': argument error.'
             msgtab.body.data = nil
+            return msgtab
+        end
+        if msgtab.body.createOnly == true then
+            -- 名称检查与创建必须由同一次 open 完成，其他控制端也可能正在写这个目录。
+            if not exclusive_create_flags or msgtab.body.path == '' or msgtab.body.path:find('\0', 1, true)
+                or msgtab.body.directory == true or msgtab.body.data ~= nil then
+                msgtab.body.data = nil
+                msgtab.error = msgtab.type .. ': argument error.'
+                return msgtab
+            end
+            local fd, err, errno = unix.open(path, exclusive_create_flags)
+            if not fd then
+                if errno == unix.EEXIST then
+                    msgtab.body.created = false
+                else
+                    msgtab.error = msgtab.type .. ': ' .. err
+                end
+                return msgtab
+            end
+            unix.fchown(fd, 501, 501)
+            local ok, close_err = unix.close(fd)
+            if ok then
+                msgtab.body.created = true
+            else
+                msgtab.error = msgtab.type .. ': ' .. close_err
+            end
             return msgtab
         end
         if msgtab.body.directory == true then

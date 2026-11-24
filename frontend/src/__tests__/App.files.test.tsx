@@ -2,12 +2,20 @@
 import { render } from 'solid-js/web';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import App from '../App';
+import { DialogProvider } from '../components/DialogContext';
 import { I18nProvider, translate } from '../i18n';
 import { authFetch } from '../services/httpAuth';
 
-const feedback = vi.hoisted(() => ({ showError: vi.fn(), alert: vi.fn(async (_message: string) => {}), prompt: vi.fn(async () => '') }));
+const feedback = vi.hoisted(() => ({
+  realDialogs: false,
+  showError: vi.fn(), alert: vi.fn(async (_message: string) => {}),
+  prompt: vi.fn(async () => ''), confirm: vi.fn(async () => false),
+}));
 vi.mock('../components/ToastContext', () => ({ useToast: () => ({ showError: feedback.showError, showSuccess: vi.fn(), showWarning: vi.fn() }) }));
-vi.mock('../components/DialogContext', () => ({ useDialog: () => ({ alert: feedback.alert, prompt: feedback.prompt, confirm: vi.fn(async () => false) }) }));
+vi.mock('../components/DialogContext', async importOriginal => {
+  const actual = await importOriginal<typeof import('../components/DialogContext')>();
+  return { ...actual, useDialog: () => feedback.realDialogs ? actual.useDialog() : feedback };
+});
 vi.mock('../components/ThemeContext', () => ({ useTheme: () => ({ themeMode: () => 'system', cycleTheme: vi.fn() }) }));
 vi.mock('../components/LoginForm', () => ({ default: (props: any) => <button data-testid="login" onClick={() => props.onLogin({ server: 'server-a', port: '46980', password: 'test-only' })}>Log in</button> }));
 vi.mock('../components/DeviceList', () => ({ default: (props: any) => <>
@@ -37,7 +45,7 @@ class Socket {
   send(data: string) {
     const message = JSON.parse(data);
     this.sent.push(message);
-    if (message.type === 'control/devices') queueMicrotask(() => this.receive({ type: 'control/devices', body: {
+    if (message.type === 'control/devices') queueMicrotask(() => this.receive({ type: 'control/devices', serverInstance: 'test-server', body: {
       'device-a': { system: { name: 'Device A' }, deviceSession: Socket.deviceSession }, 'device-b': { system: { name: 'Device B' } },
     } }));
   }
@@ -62,6 +70,7 @@ describe('App device file responses', () => {
 
   beforeEach(() => {
     Socket.instances = [];
+    feedback.realDialogs = false;
     downloads = [];
     feedback.showError.mockClear();
     feedback.alert.mockClear();
@@ -88,19 +97,19 @@ describe('App device file responses', () => {
     vi.resetAllMocks();
   });
 
-  function requests(type: string) {
-    return Socket.instances[0].sent.filter(message => message.type === 'control/command' && message.body.type === type);
+  function requests(type: string, socket = Socket.instances[0]) {
+    return socket.sent.filter(message => message.type === 'control/command' && message.body.type === type);
   }
 
-  function reply(request: any, body: unknown, error?: string) {
-    Socket.instances[0].receive({ type: request.body.type, requestId: request.body.requestId, udid: request.body.devices[0], body, error });
+  function reply(request: any, body: unknown, error?: string, socket = Socket.instances[0]) {
+    socket.receive({ type: request.body.type, requestId: request.body.requestId, udid: request.body.devices[0], body, error });
   }
 
-  async function open(deviceSession?: number) {
+  async function open(deviceSession?: number, followBrowserLanguage = false) {
     Socket.deviceSession = deviceSession;
     const host = document.createElement('div');
     document.body.append(host);
-    dispose = render(() => <I18nProvider defaultLocale="en-US"><App /></I18nProvider>, host);
+    dispose = render(() => <I18nProvider defaultLocale={followBrowserLanguage ? undefined : 'en-US'}><DialogProvider><App /></DialogProvider></I18nProvider>, host);
     await vi.waitFor(() => expect(document.querySelector('[data-testid="login"]')).toBeTruthy());
     document.querySelector<HTMLButtonElement>('[data-testid="login"]')!.click();
     await vi.waitFor(() => expect(document.querySelector('[data-testid="open-a"]')).toBeTruthy());
@@ -141,6 +150,33 @@ describe('App device file responses', () => {
     await Promise.resolve();
     expect(host.textContent).toContain('device-b.txt');
     expect(host.textContent).not.toContain('device-a.txt');
+  });
+
+  it('浏览、下载和删除使用设备返回的原名，保留目录和文件末尾的空格', async () => {
+    const host = await open(41);
+    reply(requests('file/list')[0], [file('Reports', 'dir'), file('Reports ', 'dir')]);
+    const folder = () => [...host.querySelectorAll<HTMLElement>('[class*="fileName"]')].find(node => node.textContent === 'Reports ');
+    await vi.waitFor(() => expect(folder()).toBeTruthy());
+    folder()!.click();
+    const list = requests('file/list')[1];
+    expect(list.body.body.path).toBe('/lua/scripts/Reports ');
+    reply(list, [file('notes.txt'), file('notes.txt ')]);
+
+    const path = '/lua/scripts/Reports /notes.txt ';
+    await contextAction('notes.txt ', 'common.download');
+    const get = requests('file/get')[0];
+    expect(get.body.body.path).toBe(path);
+    reply(get, btoa('selected file'));
+    feedback.prompt.mockResolvedValueOnce('notes.txt ');
+    await contextAction('notes.txt ', 'common.rename');
+    await Promise.resolve();
+    expect(requests('file/move')).toHaveLength(0);
+    feedback.confirm.mockResolvedValueOnce(true);
+    await contextAction('notes.txt ', 'common.delete');
+    await vi.waitFor(() => expect(requests('file/delete')).toHaveLength(1));
+    const deletion = requests('file/delete')[0];
+    expect(deletion.body.body.path).toBe(path);
+    reply(deletion, deletion.body.body);
   });
 
   it('后台目录扫描不替换可见列表，读取失败会中止发送', async () => {
@@ -201,11 +237,191 @@ describe('App device file responses', () => {
     expect(button('common.save').disabled).toBe(false);
   });
 
-  it('目录读取失败显示错误并结束加载状态', async () => {
+  it('目录读取失败显示重试，只有重试成功返回空列表才显示空目录', async () => {
     const host = await open();
-    reply(requests('file/list')[0], undefined, 'permission denied');
-    await vi.waitFor(() => expect(feedback.showError).toHaveBeenCalledWith('Load failed: permission denied'));
-    expect(host.querySelector('[class*="loading"]')).toBeNull();
+    const first = requests('file/list')[0];
+    reply(first, undefined, 'permission denied');
+    await vi.waitFor(() => expect(host.querySelector('[role="alert"]')?.textContent).toBe('Load failed: permission denied'));
+    expect(host.textContent).not.toContain(translate('en-US', 'files.empty'));
+    button('common.retry').click();
+    const lists = requests('file/list');
+    expect(lists).toHaveLength(2);
+    expect(lists[1].body.body.path).toBe(first.body.body.path);
+    reply(lists[1], []);
+    await vi.waitFor(() => expect(host.textContent).toContain(translate('en-US', 'files.empty')));
+    expect(host.querySelector('[role="alert"]')).toBeNull();
+  });
+
+  it('切换语言时重新翻译常驻的目录错误和原因，不重新读取目录', async () => {
+    const language = vi.spyOn(window.navigator, 'languages', 'get').mockReturnValue(['en-US']);
+    const host = await open(undefined, true);
+    const request = requests('file/list')[0];
+    const code = 'error.file.path_invalid';
+    Socket.instances[0].receive({ type: 'file/list', requestId: request.body.requestId, udid: 'device-a', errorCode: code });
+    const message = (locale: 'en-US' | 'zh-CN') => translate(locale, 'files.load_failed', { msg: translate(locale, code) });
+    await vi.waitFor(() => expect(host.querySelector('[role="alert"]')?.textContent).toBe(message('en-US')));
+    language.mockReturnValue(['zh-CN']);
+    window.dispatchEvent(new Event('languagechange'));
+    await vi.waitFor(() => expect(host.querySelector('[role="alert"]')?.textContent).toBe(message('zh-CN')));
+    expect(requests('file/list')).toHaveLength(1);
+  });
+
+  it('目录重试只保留仍然存在的勾选，消失的名字再次出现也不会被删除', async () => {
+    const host = await open(41);
+    reply(requests('file/list')[0], [file('gone.txt'), file('kept.txt')]);
+    await vi.waitFor(() => expect(host.textContent).toContain('kept.txt'));
+    button('common.select_mode').click();
+    button('common.select_all').click();
+    button('common.refresh').click();
+    expect(button('common.delete').disabled).toBe(true);
+    reply(requests('file/list')[1], undefined, 'read failed');
+    await vi.waitFor(() => expect(host.querySelector('[role="alert"]')).toBeTruthy());
+    expect(button('common.delete').disabled).toBe(true);
+    button('common.retry').click();
+    reply(requests('file/list')[2], [file('kept.txt'), file('new.txt')]);
+    await vi.waitFor(() => expect(host.textContent).toContain('new.txt'));
+    expect(host.querySelector('[class*="selectedCount"]')?.textContent?.trim()).toBe('1 selected');
+
+    button('common.refresh').click();
+    reply(requests('file/list')[3], [file('kept.txt'), file('gone.txt')]);
+    await vi.waitFor(() => expect(host.textContent).toContain('gone.txt'));
+    feedback.confirm.mockResolvedValueOnce(true);
+    button('common.delete').click();
+    await vi.waitFor(() => expect(requests('file/delete').map(item => item.body.body.path)).toEqual(['/lua/scripts/kept.txt']));
+    reply(requests('file/delete')[0], { path: '/lua/scripts/kept.txt' });
+  });
+
+  it('网页连回原手机后读目录失败，旧文件、勾选和右键菜单不会恢复', async () => {
+    const host = await open(41);
+    reply(requests('file/list')[0], [file('first.txt')]);
+    await vi.waitFor(() => expect(host.textContent).toContain('first.txt'));
+    button('common.select_mode').click();
+    button('common.select_all').click();
+    expect(button('common.delete').disabled).toBe(false);
+    host.querySelector('[class*="fileName"]')!.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true }));
+    expect(host.querySelector('[class*="contextBackdrop"]')).toBeTruthy();
+
+    vi.useFakeTimers();
+    Socket.instances[0].close(1006);
+    await vi.advanceTimersByTimeAsync(3100);
+    const socket = Socket.instances[1];
+    const lists = requests('file/list', socket);
+    expect(lists).toHaveLength(1);
+    reply(lists[0], undefined, 'directory read failed', socket);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(host.querySelector('[role="alert"]')?.textContent).toBe('Load failed: directory read failed');
+    expect(host.textContent).not.toContain(translate('en-US', 'files.empty'));
+    expect(host.querySelector('[class*="fileName"]')).toBeNull();
+    expect(host.querySelector('[class*="contextBackdrop"]')).toBeNull();
+    expect(button('common.delete').disabled).toBe(true);
+  });
+
+  it('目录加载时可以输入新文件名，连回原手机后确认仍以设备当前的目录为准', async () => {
+    feedback.realDialogs = true;
+    const host = await open(41);
+    button('common.new_file').click();
+    const ok = button('common.confirm');
+    const input = ok.closest('[class*="modal"]')!.querySelector('input')!;
+    input.value = 'notes.txt';
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+    reply(requests('file/list')[0], [file('first.txt')]);
+    await vi.waitFor(() => expect(host.textContent).toContain('first.txt'));
+
+    vi.useFakeTimers();
+    Socket.instances[0].close(1006);
+    await vi.advanceTimersByTimeAsync(3100);
+    const socket = Socket.instances[1];
+    expect(host.contains(ok)).toBe(true);
+    expect(input.value).toBe('notes.txt');
+    ok.click();
+    await vi.advanceTimersByTimeAsync(0);
+    const lists = requests('file/list', socket);
+    expect(lists).toHaveLength(2);
+    reply(lists[0], [], undefined, socket);
+    reply(lists[1], [file('notes.txt')], undefined, socket);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(host.textContent).toContain('File "notes.txt" already exists.');
+    expect(requests('file/put', socket)).toHaveLength(0);
+  });
+
+  it('改名后刷新失败，旧设备重新读原目录，读取失败不写，成功后能复用旧名', async () => {
+    const host = await open(41);
+    reply(requests('file/list')[0], [file('old.txt')]);
+    feedback.prompt.mockResolvedValueOnce('new.txt');
+    await contextAction('old.txt', 'common.rename');
+    await vi.waitFor(() => expect(requests('file/move')).toHaveLength(1));
+    const move = requests('file/move')[0];
+    reply(move, move.body.body);
+    await vi.waitFor(() => expect(requests('file/list')).toHaveLength(2));
+    reply(requests('file/list')[1], undefined, 'read failed');
+    await vi.waitFor(() => expect(host.querySelector('[role="alert"]')?.textContent).toBe('Load failed: read failed'));
+    feedback.prompt.mockResolvedValue('old.txt');
+    button('common.new_file').click();
+    await vi.waitFor(() => expect(requests('file/list')).toHaveLength(3));
+    reply(requests('file/list')[2], undefined, 'directory unavailable');
+    await vi.waitFor(() => expect(feedback.showError).toHaveBeenCalledWith(expect.stringContaining('directory unavailable')));
+    expect(requests('file/put')).toHaveLength(0);
+    button('common.new_file').click();
+    await vi.waitFor(() => expect(requests('file/list')).toHaveLength(4));
+    const check = requests('file/list')[3];
+    expect(check.body.body.path).toBe('/lua/scripts');
+    reply(check, [file('new.txt')]);
+    await vi.waitFor(() => expect(requests('file/put')).toHaveLength(1));
+    const put = requests('file/put')[0];
+    expect(put.body).toMatchObject({ deviceSessions: { 'device-a': 41 }, body: { path: '/lua/scripts/old.txt', data: '' } });
+    reply(put, { path: '/lua/scripts/old.txt' });
+    await vi.waitFor(() => expect(requests('file/list')).toHaveLength(5));
+    reply(requests('file/list')[4], [file('old.txt'), file('new.txt')]);
+  });
+
+  it.each(['common.delete', 'common.rename'])('网页重连后，断线前未确认的 %s 自动取消', async action => {
+    feedback.realDialogs = true;
+    const host = await open(41);
+    reply(requests('file/list')[0], [file('notes.txt')]);
+    await contextAction('notes.txt', action);
+    const ok = button('common.confirm');
+    if (action === 'common.rename') {
+      const input = ok.closest('[class*="modal"]')!.querySelector('input')!;
+      input.value = 'archive.txt';
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+    }
+    vi.useFakeTimers();
+    Socket.instances[0].close(1006);
+    await vi.advanceTimersByTimeAsync(3100);
+    const socket = Socket.instances[1];
+    reply(requests('file/list', socket)[0], undefined, 'directory unavailable', socket);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(host.contains(ok)).toBe(false);
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter' }));
+    await vi.advanceTimersByTimeAsync(0);
+    const type = action === 'common.delete' ? 'file/delete' : 'file/move';
+    expect(Socket.instances.flatMap(connection => requests(type, connection))).toHaveLength(0);
+  });
+
+  it.each(['单项', '批量'])('%s删除确认跨连接时取消，换连接后重新选择才能删除', async mode => {
+    feedback.realDialogs = true;
+    const host = await open(41);
+    reply(requests('file/list')[0], [{ ...file('notes.txt'), ino: 101 }]);
+    await vi.waitFor(() => expect(host.textContent).toContain('notes.txt'));
+    if (mode === '批量') {
+      button('common.select_mode').click();
+      button('common.select_all').click();
+      button('common.delete').click();
+    } else {
+      await contextAction('notes.txt', 'common.delete');
+    }
+    const oldConfirm = button('common.confirm');
+    Socket.instances[0].receive({ type: 'app/state', body: { system: { udid: 'device-a' }, deviceSession: 42 } });
+    await vi.waitFor(() => expect(requests('file/list')).toHaveLength(2));
+    reply(requests('file/list')[1], [{ ...file('notes.txt'), ino: 202 }]);
+    expect(host.contains(oldConfirm)).toBe(false);
+    expect(requests('file/delete')).toHaveLength(0);
+    await contextAction('notes.txt', 'common.delete');
+    button('common.confirm').click();
+    await vi.waitFor(() => expect(requests('file/delete')).toHaveLength(1));
+    const deletion = requests('file/delete')[0];
+    expect(deletion.body).toMatchObject({ deviceSessions: { 'device-a': 42 }, body: { path: '/lua/scripts/notes.txt' } });
+    reply(deletion, deletion.body.body);
   });
 
   it('大文件上传完成后刷新当前目录，不猜测不存在的文件路径字段', async () => {
@@ -214,6 +430,41 @@ describe('App device file responses', () => {
     reply(requests('file/list').at(-1), [file('existing.bin')]);
     Socket.instances[0].receive({ type: 'transfer/fetch/complete', udid: 'device-a', body: { success: true, targetPath: '/res/new.bin' } });
     expect(requests('file/list').at(-1).body.body.path).toBe('/res');
+  });
+
+  it.each([false, true])('后台上传刷新时保留批量确认，按返回的条目类型决定能否继续（换类型 %s）', async changedType => {
+    feedback.realDialogs = true;
+    const host = await open(41);
+    const entries = [file('a.txt'), file('b.txt')];
+    reply(requests('file/list')[0], entries);
+    await vi.waitFor(() => expect(host.textContent).toContain('a.txt'));
+    button('common.select_mode').click();
+    button('common.select_all').click();
+    button('common.delete').click();
+    const ok = button('common.confirm');
+    Socket.instances[0].receive({ type: 'transfer/fetch/complete', udid: 'device-a', body: { success: true, targetPath: '/res/other.bin' } });
+    expect(host.contains(ok)).toBe(true);
+    expect(ok.disabled).toBe(true);
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter' }));
+    await Promise.resolve();
+    expect(requests('file/delete')).toHaveLength(0);
+    const lists = requests('file/list');
+    expect(lists).toHaveLength(2);
+    reply(lists[1], changedType ? [file('a.txt', 'dir'), file('b.txt')] : entries);
+
+    if (changedType) {
+      await vi.waitFor(() => expect(host.contains(ok)).toBe(false));
+      expect(host.querySelector('[class*="selectedCount"]')?.textContent?.trim()).toBe('1 selected');
+      button('common.delete').click();
+      button('common.confirm').click();
+    } else {
+      await vi.waitFor(() => expect(ok.disabled).toBe(false));
+      expect(host.contains(ok)).toBe(true);
+      ok.click();
+    }
+    const expected = changedType ? ['/lua/scripts/b.txt'] : ['/lua/scripts/a.txt', '/lua/scripts/b.txt'];
+    await vi.waitFor(() => expect(requests('file/delete').map(request => request.body.body.path)).toEqual(expected));
+    for (const request of requests('file/delete')) reply(request, request.body.body);
   });
 
   it('浏览器关闭重开后同一设备的旧目录请求也会失效', async () => {
@@ -345,19 +596,26 @@ describe('App device file responses', () => {
     await vi.waitFor(() => expect(host.querySelector('textarea')).toBeNull());
   });
 
-  it('保存期间断线会保留草稿并解除保存状态', async () => {
-    const host = await open();
+  it('保存期间断线会解除保存状态，连回原手机后保留草稿', async () => {
+    const host = await open(41);
     reply(requests('file/list')[0], [file('edit.lua')]);
     await contextAction('edit.lua', 'common.edit');
     reply(requests('file/get')[0], btoa('draft on disconnect'));
     await vi.waitFor(() => expect(host.querySelector('textarea')?.readOnly).toBe(false));
     button('common.save').click();
     await vi.waitFor(() => expect(requests('file/put')).toHaveLength(1));
-    Socket.instances[0].close();
-    await vi.waitFor(() => expect(feedback.showError).toHaveBeenCalledWith(expect.stringContaining('Save failed:')));
-    expect(host.querySelector('textarea')?.value).toBe('draft on disconnect');
+    vi.useFakeTimers();
+    Socket.instances[0].close(1006);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(feedback.showError).toHaveBeenCalledWith(expect.stringContaining('Save failed:'));
     expect(host.querySelector('textarea')?.readOnly).toBe(false);
     expect(button('common.save').disabled).toBe(false);
+    await vi.advanceTimersByTimeAsync(3100);
+    const socket = Socket.instances[1];
+    reply(requests('file/list', socket)[0], [file('edit.lua')], undefined, socket);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(host.querySelector('textarea')?.value).toBe('draft on disconnect');
+    expect(requests('file/put', socket)).toHaveLength(0);
   });
 
   it('旧保存失败不会干扰重开的编辑器，未关联的文件操作失败仍提示', async () => {
@@ -472,6 +730,51 @@ describe('App device file responses', () => {
     expect(requests('file/list')[3].body.body.path).toBe('/lua/scripts');
   });
 
+  it('网页断线暂停剪切粘贴，连回原设备后只保留没发出去的文件', async () => {
+    const host = await open(41);
+    reply(requests('file/list')[0], [file('notes.txt'), file('other.txt')]);
+    await vi.waitFor(() => expect(host.textContent).toContain('notes.txt'));
+    button('common.select_mode').click();
+    button('common.select_all').click();
+    button('common.cut').click();
+    button('files.files_root').click();
+    reply(requests('file/list')[1], []);
+    await vi.waitFor(() => expect(button('common.paste').disabled).toBe(false));
+    vi.useFakeTimers();
+    Socket.instances[0].close(1006);
+    button('common.refresh').click();
+    expect(button('common.paste').disabled).toBe(true);
+    button('common.paste').click();
+    expect(requests('file/move')).toHaveLength(0);
+    await vi.advanceTimersByTimeAsync(3100);
+    const socket = Socket.instances[1];
+    reply(requests('file/list', socket)[0], [], undefined, socket);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(button('common.paste').disabled).toBe(false);
+    expect(requests('file/move', socket)).toHaveLength(0);
+    const send = socket.send.bind(socket);
+    const refuse = () => { throw new Error('send unavailable'); };
+    vi.spyOn(socket, 'send').mockImplementationOnce(refuse).mockImplementationOnce(refuse);
+    button('common.paste').click();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(requests('file/move', socket)).toHaveLength(0);
+    expect(button('common.paste').disabled).toBe(false);
+    vi.mocked(socket.send).mockImplementationOnce(send).mockImplementationOnce(refuse);
+    button('common.paste').click();
+    await vi.advanceTimersByTimeAsync(0);
+    const first = requests('file/move', socket)[0];
+    expect(first.body).toMatchObject({ deviceSessions: { 'device-a': 41 }, body: { from: '/lua/scripts/notes.txt', to: '/res/notes.txt' } });
+    expect(requests('file/move', socket)).toHaveLength(1);
+    expect(button('common.paste').disabled).toBe(false);
+    button('common.paste').click();
+    const moves = requests('file/move', socket);
+    expect(moves.map(move => move.body.body.from)).toEqual(['/lua/scripts/notes.txt', '/lua/scripts/other.txt']);
+    expect(button('common.paste').disabled).toBe(true);
+    for (const move of moves) reply(move, move.body.body, undefined, socket);
+    await vi.advanceTimersByTimeAsync(50);
+    reply(requests('file/list', socket).at(-1), [file('notes.txt'), file('other.txt')], undefined, socket);
+  });
+
   it('其它批次的回执不延长失去响应的操作，超时只重新读取目录', async () => {
     const host = await open();
     reply(requests('file/list')[0], []);
@@ -551,6 +854,8 @@ describe('App device file responses', () => {
     expect(host.querySelector('[class*="mainFileList"]')?.textContent).toContain('first.txt');
     expect(feedback.showError).toHaveBeenCalledExactlyOnceWith(translate('en-US', 'websocket.operation_unconfirmed'));
     expect(requests('file/copy')).toHaveLength(2);
+    button('common.select_mode').click();
+    expect(button('common.paste').disabled).toBe(true);
   });
 
   it('设备离线立即结束整批等待，只提示一次且不刷新或重发文件操作', async () => {

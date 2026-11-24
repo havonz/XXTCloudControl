@@ -35,6 +35,7 @@
     "none": "Không có",
     "paste": "Dán",
     "refresh": "Làm mới",
+    "retry": "Thử lại",
     "rename": "Đổi tên",
     "save": "Lưu",
     "select": "Chọn",
@@ -637,6 +638,7 @@
     "read_failed": "Đọc thất bại: {msg}",
     "save_failed": "Lưu thất bại: {msg}",
     "connection_changed": "Thiết bị đã kết nối lại. Hãy sao chép những thay đổi cần giữ rồi mở lại tệp.",
+    "target_changed": "Thiết bị đã kết nối lại. Hãy thực hiện lại thao tác.",
     "open_failed": "Mở thất bại: {msg}",
     "upload_failed": "Tải lên thất bại: {msg}",
     "upload_item_failed": "Không thể tải {name} lên: {msg}",
@@ -667,6 +669,7 @@
     "new_file_prompt": "Nhập tên tệp",
     "invalid_file_name": "Tên tệp không được chứa / hoặc \\ và không được là “.” hoặc “..”.",
     "exists": "Tệp \"{name}\" đã tồn tại.",
+    "similar_name": "XXTouch trên thiết bị này có thể coi tên này và “{name}” là cùng một tệp. Hãy chọn tên khác hoặc cập nhật XXTouch trên thiết bị rồi thử lại.",
     "edit_title": "Chỉnh sửa: {name}",
     "preview": "Xem trước",
     "selected_files": {

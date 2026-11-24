@@ -1,5 +1,5 @@
 import { createSignal, createEffect, For, Show, onCleanup, createMemo, on } from 'solid-js';
-import { useDialog } from './DialogContext';
+import { useDialog, type DialogGuard } from './DialogContext';
 import { useToast } from './ToastContext';
 import {
   IconFolderPlus,
@@ -44,23 +44,24 @@ const LARGE_FILE_THRESHOLD = 128 * 1024;
 export interface DeviceFileBrowserProps {
   deviceUdid: string;
   deviceName: string;
+  deviceConnection: symbol | undefined;
+  serverConnected: boolean;
   isOpen: boolean;
   onClose: () => void;
   onListFiles: (deviceUdid: string, path: string) => void;
   onListFilesAsync?: (deviceUdid: string, path: string) => Promise<FileItem[]>;
-  onDeleteFile: (deviceUdid: string, path: string) => void;
-  onCreateDirectory: (deviceUdid: string, path: string) => void;
+  onCreateFile: (deviceUdid: string, directory: string, name: string, openedOn: symbol | undefined) => Promise<boolean>;
   onUploadFile: (deviceUdid: string, path: string, file: File) => Promise<void>;
   onUploadLargeFile?: (deviceUdid: string, path: string, file: File) => Promise<void>; // For files > 128KB
   onDownloadFile: (deviceUdid: string, path: string) => void;
   onDownloadLargeFile?: (deviceUdid: string, path: string, fileName: string) => Promise<void>; // For files > 128KB  
-  onMoveFile: (deviceUdid: string, fromPath: string, toPath: string) => void;
-  onMutateFiles: (deviceUdid: string, operations: DeviceFileMutation[]) => void;
+  onMutateFiles: (deviceUdid: string, operations: DeviceFileMutation[], openedOn: symbol | undefined) => boolean[];
   onReadFile: (deviceUdid: string, path: string) => Promise<{ content: string; save: (file: File) => Promise<void> }>;
   onSelectScript: (deviceUdid: string, scriptName: string) => void;
   selectedScript: string | null | undefined;
-  files: FileItem[];
+  files: FileItem[] | null;
   isLoading: boolean;
+  listError?: string;
   onPullFileFromDevice?: (deviceUdid: string, sourcePath: string, category: 'scripts' | 'files' | 'reports', targetPath: string) => Promise<{success: boolean; error?: string}>;
 }
 
@@ -69,9 +70,33 @@ export default function DeviceFileBrowser(props: DeviceFileBrowserProps) {
   const { t } = useI18n();
   const [currentPath, setCurrentPath] = createSignal('/lua/scripts');
   const [showHidden, setShowHidden] = createSignal(false);
-  const [lastSelectedItem, setLastSelectedItem] = createSignal<string | null>(null);
+  const [lastSelectedItem, setLastSelectedItem] = createSignal<FileItem | null>(null);
   const [isSelectMode, setIsSelectMode] = createSignal(false);
-  const [selectedItems, setSelectedItems] = createSignal<Set<string>>(new Set<string>());
+  const [savedSelection, setSavedSelection] = createSignal(new Map<string, FileItem['type']>());
+  const selectedItems = createMemo(() => {
+    if (props.isLoading || !props.files?.length) return new Map<string, FileItem['type']>();
+    const selected = savedSelection();
+    return showHidden() || !selected.size ? selected : new Map([...selected].filter(([name]) => !name.startsWith('.')));
+  });
+
+  // 重试期间没有目录快照时保留勾选；成功返回的空目录才表示这些文件已经消失。
+  createEffect(on(() => props.files, files => {
+    if (!files) return;
+    const selected = savedSelection();
+    const anchor = lastSelectedItem();
+    if (!selected.size && !anchor) return;
+    const missing = new Map(selected);
+    if (anchor) missing.set(anchor.name, anchor.type);
+    for (const file of files) {
+      // 同名文件可能已经换成目录，不能让新目录继承原文件的删除授权。
+      if (missing.get(file.name) === file.type) missing.delete(file.name);
+      if (!missing.size) return;
+    }
+    const remaining = new Map(selected);
+    for (const name of missing.keys()) remaining.delete(name);
+    if (remaining.size !== selected.size) setSavedSelection(remaining);
+    if (anchor && missing.has(anchor.name)) setLastSelectedItem(null);
+  }));
   const [isDragOver, setIsDragOver] = createSignal(false);
   const [isUploading, setIsUploading] = createSignal(false);
   const mainBackdropClose = createBackdropClose(() => props.onClose());
@@ -85,6 +110,7 @@ export default function DeviceFileBrowser(props: DeviceFileBrowserProps) {
     items: string[];  // 文件名列表
     srcPath: string;  // 源目录路径
     mode: 'copy' | 'cut';
+    connection: symbol | undefined;
   } | null>(null);
 
   // 编辑器弹窗
@@ -107,6 +133,20 @@ export default function DeviceFileBrowser(props: DeviceFileBrowserProps) {
   const [contextMenuPosition, setContextMenuPosition] = createSignal({ x: 0, y: 0 });
   let contextLongPressTimer: ReturnType<typeof setTimeout> | null = null;
 
+  const cancelContextLongPress = () => {
+    if (contextLongPressTimer) {
+      clearTimeout(contextLongPressTimer);
+      contextLongPressTimer = null;
+    }
+  };
+
+  const clearFileSelectionAndMenu = () => {
+    cancelContextLongPress();
+    setContextMenuFile(null);
+    setSavedSelection(new Map());
+    setLastSelectedItem(null);
+  };
+
   // 发送到云控模态框
   const [showSendToCloudModal, setShowSendToCloudModal] = createSignal(false);
   const [sendToCloudPendingItems, setSendToCloudPendingItems] = createSignal<string[]>([]);
@@ -122,27 +162,37 @@ export default function DeviceFileBrowser(props: DeviceFileBrowserProps) {
   
   const toast = useToast();
 
+  // 即使连回原设备，断线前勾选的文件和右键菜单也可能已经过时。
+  createEffect(on(() => props.serverConnected, connected => {
+    if (connected) clearFileSelectionAndMenu();
+  }, { defer: true }));
+
   // 当组件打开时，加载默认目录
-  createEffect(on([() => props.isOpen, () => props.deviceUdid], ([isOpen, deviceUdid]) => {
-    // 组件关闭后会保留实例，旧设备的扫描、编辑器和剪贴板不能带到下一台设备。
+  createEffect(on([() => props.isOpen, () => props.deviceUdid, () => props.deviceConnection], ([isOpen, deviceUdid], previous) => {
+    // 新连接可能有同名文件，旧选择、菜单和剪贴板只能用于原工作区。
     sendToCloudTarget = null;
     setShowSendToCloudModal(false);
     setSendToCloudPendingItems([]);
     setIsScanning(false);
-    closeEditor();
-    setContextMenuFile(null);
+    if (listRefreshTimer) {
+      clearTimeout(listRefreshTimer);
+      listRefreshTimer = null;
+    }
+    clearFileSelectionAndMenu();
     setClipboard(null);
-    if (isOpen) {
-      setCurrentPath('/lua/scripts');
-      props.onListFiles(deviceUdid, '/lua/scripts');
-      setIsSelectMode(false);
-      setSelectedItems(new Set<string>());
+    setIsSelectMode(false);
+    if (!previous || previous[0] !== isOpen || previous[1] !== deviceUdid) {
+      closeEditor();
+      if (isOpen) {
+        setCurrentPath('/lua/scripts');
+        props.onListFiles(deviceUdid, '/lua/scripts');
+      }
     }
   }));
 
   const runtimeUpdated = (event: Event) => {
     if (!props.isOpen || (event as CustomEvent).detail?.deviceId !== props.deviceUdid) return;
-    setSelectedItems(new Set<string>());
+    setSavedSelection(new Map());
     setClipboard(null);
     props.onListFiles(props.deviceUdid, currentPath());
   };
@@ -151,7 +201,7 @@ export default function DeviceFileBrowser(props: DeviceFileBrowserProps) {
 
   // 文件排序函数：文件夹在前，文件在后，都按名称正序排序
   const sortedFiles = createMemo(() => {
-    let result = [...props.files].sort((a, b) => {
+    let result = [...(props.files ?? [])].sort((a, b) => {
       // 先按类型排序：文件夹在前
       if (a.type === 'directory' && b.type === 'file') return -1;
       if (a.type === 'file' && b.type === 'directory') return 1;
@@ -169,7 +219,7 @@ export default function DeviceFileBrowser(props: DeviceFileBrowserProps) {
 
   const handleNavigate = (path: string) => {
     setCurrentPath(path);
-    setSelectedItems(new Set<string>());
+    setSavedSelection(new Map());
     props.onListFiles(props.deviceUdid, path);
   };
 
@@ -185,6 +235,12 @@ export default function DeviceFileBrowser(props: DeviceFileBrowserProps) {
       }
     }, delayMs);
   };
+
+  let breadcrumbBar: HTMLDivElement | undefined;
+  const revealCurrentDirectory = () => {
+    if (breadcrumbBar) breadcrumbBar.scrollTop = breadcrumbBar.scrollHeight;
+  };
+  createEffect(on(currentPath, revealCurrentDirectory));
 
   const handleKeyDown = (e: KeyboardEvent) => {
     if (e.key === 'Escape') {
@@ -207,17 +263,11 @@ export default function DeviceFileBrowser(props: DeviceFileBrowserProps) {
   };
 
   const handleFileTouchStartForContext = (file: FileItem) => {
+    cancelContextLongPress();
     contextLongPressTimer = setTimeout(() => {
       setContextMenuFile(file);
       setContextMenuPosition({ x: window.innerWidth / 2, y: window.innerHeight / 2 });
     }, 500);
-  };
-
-  const handleFileTouchEndForContext = () => {
-    if (contextLongPressTimer) {
-      clearTimeout(contextLongPressTimer);
-      contextLongPressTimer = null;
-    }
   };
 
   const closeContextMenu = () => {
@@ -228,13 +278,16 @@ export default function DeviceFileBrowser(props: DeviceFileBrowserProps) {
     if (!props.isOpen) return;
 
     window.addEventListener('keydown', handleKeyDown);
+    window.addEventListener('resize', revealCurrentDirectory);
     onCleanup(() => {
       window.removeEventListener('keydown', handleKeyDown);
+      window.removeEventListener('resize', revealCurrentDirectory);
     });
   });
 
   onCleanup(() => {
     disposed = true;
+    cancelContextLongPress();
     sendToCloudTarget = null;
     editorRequest = null;
     if (listRefreshTimer) {
@@ -245,11 +298,11 @@ export default function DeviceFileBrowser(props: DeviceFileBrowserProps) {
 
   const handleFileClick = (file: FileItem, e?: MouseEvent) => {
     if (isSelectMode()) {
-      const current = new Set<string>(selectedItems());
+      const current = new Map(savedSelection());
       
       if (e?.shiftKey && lastSelectedItem()) {
         const files = sortedFiles();
-        const lastIndex = files.findIndex(f => f.name === lastSelectedItem());
+        const lastIndex = files.findIndex(f => f.name === lastSelectedItem()?.name);
         const currentIndex = files.findIndex(f => f.name === file.name);
         
         if (lastIndex !== -1 && currentIndex !== -1) {
@@ -257,9 +310,9 @@ export default function DeviceFileBrowser(props: DeviceFileBrowserProps) {
           const end = Math.max(lastIndex, currentIndex);
           const range = files.slice(start, end + 1);
           
-          range.forEach(f => current.add(f.name));
-          setSelectedItems(current);
-          setLastSelectedItem(file.name);
+          range.forEach(f => current.set(f.name, f.type));
+          setSavedSelection(current);
+          setLastSelectedItem(file);
           return;
         }
       }
@@ -267,10 +320,10 @@ export default function DeviceFileBrowser(props: DeviceFileBrowserProps) {
       if (current.has(file.name)) {
         current.delete(file.name);
       } else {
-        current.add(file.name);
+        current.set(file.name, file.type);
       }
-      setSelectedItems(current);
-      setLastSelectedItem(file.name);
+      setSavedSelection(current);
+      setLastSelectedItem(file);
     } else if (file.type === 'directory') {
       const newPath = currentPath() === '/' 
         ? `/${file.name}` 
@@ -279,13 +332,46 @@ export default function DeviceFileBrowser(props: DeviceFileBrowserProps) {
     }
   };
 
-  const handleDeleteFile = async (file: FileItem) => {
+  const fileActionGuard = (deviceUdid: string, directory: string, openedOn: symbol | undefined, file?: FileItem): DialogGuard => {
+    const serverWasConnected = props.serverConnected;
+    const selectionAtOpen = savedSelection();
+    // 切换浏览的设备时仍以原目标为准；原设备换连接或网页掉线后需重新选择。
+    return () => {
+      if (props.serverConnected !== serverWasConnected
+        || (props.deviceUdid === deviceUdid && props.deviceConnection !== undefined && props.deviceConnection !== openedOn)) return 'expired';
+      if (!props.isOpen || props.deviceUdid !== deviceUdid || currentPath() !== directory) return 'ready';
+      // 等正在进行的目录读取完成后再决定，后台上传也可能触发这次刷新。
+      if (props.isLoading) return 'waiting';
+      if (props.listError) return 'expired';
+      if (!props.files) return 'waiting';
+      const unchanged = file
+        ? props.files.some(entry => entry.name === file.name && entry.type === file.type)
+        : savedSelection() === selectionAtOpen;
+      return unchanged ? 'ready' : 'expired';
+    };
+  };
+
+  const handleDeleteFiles = async (file?: FileItem) => {
     const deviceUdid = props.deviceUdid;
     const directory = currentPath();
-    const deleteFile = props.onDeleteFile;
-    const fullPath = directory === '/' ? `/${file.name}` : `${directory}/${file.name}`;
-    if (!await dialog.confirm(t('files.delete_confirm', { name: file.name }))) return;
-    deleteFile(deviceUdid, fullPath);
+    const openedOn = props.deviceConnection;
+    const names = file ? [file.name] : [...selectedItems().keys()];
+    if (!names.length) return;
+    const guard = fileActionGuard(deviceUdid, directory, openedOn, file);
+    const confirmation = file ? t('files.delete_confirm', { name: file.name }) : t('files.batch_delete_confirm', { count: names.length });
+    if (!await dialog.confirm(confirmation, undefined, guard) || guard() !== 'ready') return;
+    const operations: DeviceFileMutation[] = names.map(name => {
+      const path = directory === '/' ? `/${name}` : `${directory}/${name}`;
+      return { type: 'file/delete', body: { path } };
+    });
+    const submitted = props.onMutateFiles(deviceUdid, operations, openedOn);
+    if (!file && submitted.includes(true) && props.isOpen && props.deviceUdid === deviceUdid && props.deviceConnection === openedOn && currentPath() === directory) {
+      const remaining = new Map(savedSelection());
+      submitted.forEach((sent, index) => {
+        if (sent) remaining.delete(names[index]);
+      });
+      setSavedSelection(remaining);
+    }
   };
 
   const handleDownloadFile = async (file: FileItem) => {
@@ -333,18 +419,18 @@ export default function DeviceFileBrowser(props: DeviceFileBrowserProps) {
   const handleRenameFile = async (file: FileItem) => {
     const deviceUdid = props.deviceUdid;
     const directory = currentPath();
-    const moveFile = props.onMoveFile;
-    const newName = await dialog.prompt(t('files.rename_prompt'), file.name, t('common.rename'));
-    if (!newName?.trim() || newName.trim() === file.name) return;
+    const openedOn = props.deviceConnection;
+    const guard = fileActionGuard(deviceUdid, directory, openedOn, file);
+    const newName = await dialog.prompt(t('files.rename_prompt'), file.name, t('common.rename'), guard);
+    const name = newName?.trim();
+    if (!name || newName === file.name || name === file.name || guard() !== 'ready') return;
 
     const fromPath = directory === '/'
       ? `/${file.name}` 
       : `${directory}/${file.name}`;
-    const toPath = directory === '/'
-      ? `/${newName.trim()}` 
-      : `${directory}/${newName.trim()}`;
+    const toPath = directory === '/' ? `/${name}` : `${directory}/${name}`;
 
-    moveFile(deviceUdid, fromPath, toPath);
+    props.onMutateFiles(deviceUdid, [{ type: 'file/move', body: { from: fromPath, to: toPath } }], openedOn);
   };
 
   // 编辑文件
@@ -399,7 +485,7 @@ export default function DeviceFileBrowser(props: DeviceFileBrowserProps) {
   const handleCreateFolder = async () => {
     const deviceUdid = props.deviceUdid;
     const directory = currentPath();
-    const createDirectory = props.onCreateDirectory;
+    const openedOn = props.deviceConnection;
     const folderName = await dialog.prompt(t('files.new_folder_prompt'), '', t('common.new_folder'));
     if (!folderName?.trim()) return;
 
@@ -407,41 +493,30 @@ export default function DeviceFileBrowser(props: DeviceFileBrowserProps) {
       ? `/${folderName.trim()}` 
       : `${directory}/${folderName.trim()}`;
     
-    createDirectory(deviceUdid, folderPath);
+    props.onMutateFiles(deviceUdid, [{ type: 'file/put', body: { path: folderPath, directory: true } }], openedOn);
   };
 
   const handleCreateFile = async () => {
     const deviceUdid = props.deviceUdid;
     const directory = currentPath();
-    const names = new Set(props.files.map(file => file.name));
-    const uploadFile = props.onUploadFile;
+    const openedOn = props.deviceConnection;
     const fileName = await dialog.prompt(t('files.new_file_prompt'), '', t('common.new_file'));
     if (!fileName?.trim()) return;
 
     const name = fileName.trim();
-    if (name === '.' || name === '..' || /[/\\]/.test(name)) {
+    if (name === '.' || name === '..' || /[/\\]/.test(name) || name.includes('\0')) {
       await dialog.alert(t('files.invalid_file_name'));
       return;
     }
 
-    // 检查文件是否已存在
-    const exists = names.has(name);
-    if (exists) {
-      await dialog.alert(t('files.exists', { name }));
-      return;
-    }
-
-    const filePath = directory === '/'
-      ? `/${name}` 
-      : `${directory}/${name}`;
-    
-    // 创建空文件（模拟上传一个空 Blob）
-    const emptyFile = new File([], name, { type: 'text/plain' });
     try {
-      await uploadFile(deviceUdid, filePath, emptyFile);
+      if (!await props.onCreateFile(deviceUdid, directory, name, openedOn)) {
+        await dialog.alert(t('files.exists', { name }));
+        return;
+      }
       scheduleListRefresh(0, deviceUdid, directory);
     } catch (error) {
-      toast.showError(t('files.upload_failed', { msg: error instanceof Error ? error.message : String(error) }));
+      toast.showError(t('files.create_failed', { msg: error instanceof Error ? error.message : String(error) }));
     }
   };
 
@@ -517,11 +592,11 @@ export default function DeviceFileBrowser(props: DeviceFileBrowserProps) {
   };
 
   const toggleAllSelection = () => {
-    const allFileNames = sortedFiles().map(f => f.name);
-    if (selectedItems().size === allFileNames.length) {
-      setSelectedItems(new Set<string>());
+    const files = sortedFiles();
+    if (selectedItems().size === files.length) {
+      setSavedSelection(new Map());
     } else {
-      setSelectedItems(new Set<string>(allFileNames));
+      setSavedSelection(new Map(files.map(file => [file.name, file.type])));
     }
   };
 
@@ -530,9 +605,10 @@ export default function DeviceFileBrowser(props: DeviceFileBrowserProps) {
     const selected = selectedItems();
     if (selected.size === 0) return;
     setClipboard({
-      items: Array.from(selected),
+      items: [...selected.keys()],
       srcPath: currentPath(),
-      mode: 'copy'
+      mode: 'copy',
+      connection: props.deviceConnection,
     });
   };
 
@@ -541,16 +617,17 @@ export default function DeviceFileBrowser(props: DeviceFileBrowserProps) {
     const selected = selectedItems();
     if (selected.size === 0) return;
     setClipboard({
-      items: Array.from(selected),
+      items: [...selected.keys()],
       srcPath: currentPath(),
-      mode: 'cut'
+      mode: 'cut',
+      connection: props.deviceConnection,
     });
   };
 
   // 粘贴剪贴板中的项目
   const handlePaste = async () => {
     const cb = clipboard();
-    if (!cb || cb.items.length === 0) return;
+    if (!props.serverConnected || !cb || cb.items.length === 0) return;
     
     // 不能粘贴到相同目录
     if (cb.srcPath === currentPath()) {
@@ -565,21 +642,21 @@ export default function DeviceFileBrowser(props: DeviceFileBrowserProps) {
       const toPath = directory === '/' ? `/${item}` : `${directory}/${item}`;
       return {
         type: cb.mode === 'copy' ? 'file/copy' : 'file/move',
-        body: { from: fromPath.trim(), to: toPath.trim() },
+        body: { from: fromPath, to: toPath },
       };
     });
-    props.onMutateFiles(deviceUdid, operations);
-    
-    // 提交后清空剪切记录，避免再次粘贴同一批源文件。
-    if (cb.mode === 'cut') {
-      setClipboard(null);
+    const submitted = props.onMutateFiles(deviceUdid, operations, cb.connection);
+
+    if (cb.mode === 'cut' && submitted.includes(true)) {
+      const remaining = cb.items.filter((_, index) => !submitted[index]);
+      setClipboard(remaining.length ? { ...cb, items: remaining } : null);
     }
   };
 
   // 检查是否可以粘贴
   const canPaste = () => {
     const cb = clipboard();
-    if (!cb || cb.items.length === 0) return false;
+    if (!props.serverConnected || !cb || cb.items.length === 0) return false;
     // 不能粘贴到源目录
     return cb.srcPath !== currentPath();
   };
@@ -772,7 +849,7 @@ export default function DeviceFileBrowser(props: DeviceFileBrowserProps) {
                 class={`${styles.actionButton} ${isSelectMode() ? styles.activeAction : ''}`} 
                 onClick={() => { 
                   setIsSelectMode(!isSelectMode()); 
-                  if (!isSelectMode()) setSelectedItems(new Set<string>()); 
+                  if (!isSelectMode()) setSavedSelection(new Map());
                 }}
               >
                 <IconSquareCheck size={16} />
@@ -805,11 +882,11 @@ export default function DeviceFileBrowser(props: DeviceFileBrowserProps) {
                 </Show>
               </div>
               <div class={styles.selectActions}>
-                <button class={styles.selectAction} onClick={toggleAllSelection}>
+                <button class={styles.selectAction} onClick={toggleAllSelection} disabled={props.isLoading || !sortedFiles().length}>
                   <IconCheckDouble size={14} />
-                  <span>{selectedItems().size === sortedFiles().length ? t('files.unselect_all') : t('common.select_all')}</span>
+                  <span>{selectedItems().size > 0 && selectedItems().size === sortedFiles().length ? t('files.unselect_all') : t('common.select_all')}</span>
                 </button>
-                <button class={styles.selectAction} onClick={() => setSelectedItems(new Set())} disabled={selectedItems().size === 0}>
+                <button class={styles.selectAction} onClick={() => setSavedSelection(new Map())} disabled={selectedItems().size === 0}>
                   <IconCircleXmark size={14} />
                   <span>{t('common.clear_selection')}</span>
                 </button>
@@ -846,27 +923,8 @@ export default function DeviceFileBrowser(props: DeviceFileBrowserProps) {
                 
                 <button 
                   class={styles.deleteAction} 
-                  disabled={selectedItems().size === 0}
-                  onClick={async () => {
-                    const items = [...selectedItems()];
-                    const deviceUdid = props.deviceUdid;
-                    const directory = currentPath();
-                    const mutateFiles = props.onMutateFiles;
-                    if (await dialog.confirm(t('files.batch_delete_confirm', { count: items.length }))) {
-                      const operations: DeviceFileMutation[] = items.map(name => {
-                        const fullPath = directory === '/'
-                          ? `/${name}` 
-                          : `${directory}/${name}`;
-                        return { type: 'file/delete', body: { path: fullPath.trim() } };
-                      });
-                      mutateFiles(deviceUdid, operations);
-                      if (props.isOpen && props.deviceUdid === deviceUdid && currentPath() === directory) {
-                        const remaining = new Set(selectedItems());
-                        items.forEach(name => remaining.delete(name));
-                        setSelectedItems(remaining);
-                      }
-                    }
-                  }}
+                  disabled={selectedItems().size === 0 || !!props.listError}
+                  onClick={() => void handleDeleteFiles()}
                 >
                   <IconTrash size={14} />
                   <span>{t('common.delete')}</span>
@@ -875,7 +933,7 @@ export default function DeviceFileBrowser(props: DeviceFileBrowserProps) {
             </div>
           </Show>
 
-          <div class={styles.breadcrumbs}>
+          <div class={styles.breadcrumbs} ref={breadcrumbBar}>
             <button class={styles.breadcrumbItem} onClick={() => handleNavigate('/')}>
               <IconHouse size={14} />
               <span>{t('files.root')}</span>
@@ -926,68 +984,81 @@ export default function DeviceFileBrowser(props: DeviceFileBrowserProps) {
               <div class={styles.loading}>{t('common.loading')}</div>
             </Show>
             
-            <Show when={!props.isLoading}>
-              <div class={styles.tableHeader}>
-                <Show when={isSelectMode()}>
-                  <div class={styles.tableCell} style={{ width: '40px' }}></div>
-                </Show>
-                <div class={`${styles.tableCell} ${styles.typeColumn}`}>{t('files.type')}</div>
-                <div class={`${styles.tableCell} ${styles.nameColumn}`}>{t('files.name')}</div>
-                <div class={`${styles.tableCell} ${styles.sizeColumn}`}>{t('files.size')}</div>
-              </div>
+            <Show when={!props.isLoading && (props.files || props.listError)}>
+              <Show when={!props.listError || props.files?.length}>
+                <div class={styles.tableHeader}>
+                  <Show when={isSelectMode()}>
+                    <div class={styles.tableCell} style={{ width: '40px' }}></div>
+                  </Show>
+                  <div class={`${styles.tableCell} ${styles.typeColumn}`}>{t('files.type')}</div>
+                  <div class={`${styles.tableCell} ${styles.nameColumn}`}>{t('files.name')}</div>
+                  <div class={`${styles.tableCell} ${styles.sizeColumn}`}>{t('files.size')}</div>
+                </div>
+              </Show>
 
               <div class={styles.tableBody}>
-                <Show when={props.files.length > 0} fallback={<div class={styles.emptyMessage}>{t('files.empty')}</div>}>
-                  <For each={sortedFiles()}>
-                    {(file) => (
-                      <div 
-                        class={`${styles.tableRow} ${selectedItems().has(file.name) ? styles.selected : ''}`}
-                        onMouseDown={(e) => {
-                          if (isSelectMode() && e.button === 0) {
-                            e.preventDefault(); // Prevent text selection on shift-click
-                          }
-                        }}
-                        onClick={(e) => handleFileClick(file, e)}
-                        onContextMenu={(e) => handleFileContextMenu(e, file)}
-                        onTouchStart={() => handleFileTouchStartForContext(file)}
-                        onTouchEnd={handleFileTouchEndForContext}
-                        onTouchMove={handleFileTouchEndForContext}
-                      >
-                        <Show when={isSelectMode()}>
-                          <div class={styles.tableCell} style={{ width: '40px' }}>
-                            <input 
-                              type="checkbox" 
-                              class="themed-checkbox"
-                              checked={selectedItems().has(file.name)} 
-                              onClick={(e) => e.stopPropagation()}
-                              onChange={(e) => {
-                                handleFileClick(file, e as any);
-                              }}
-                            />
-                          </div>
-                        </Show>
-                         <div class={`${styles.tableCell} ${styles.typeColumn}`}>
-                          <span class={styles.fileIconWrapper}>
-                            <span class={`${styles.fileIcon} ${isSelectedScript(file) ? styles.selectedFileIcon : ''}`}>
-                              {renderFileIcon(file.name, { isDirectory: file.type === 'directory' })}
-                            </span>
-                            <Show when={isSelectedScript(file)}>
-                              <span class={styles.selectionBadge}>
-                                <IconCircleCheck size={10} />
-                              </span>
-                            </Show>
-                          </span>
-                        </div>
-                        <div class={`${styles.tableCell} ${styles.nameColumn}`}>
-                          <span class={styles.fileName}>{file.name}</span>
-                        </div>
-                        <div class={`${styles.tableCell} ${styles.sizeColumn}`}>
-                          {file.type === 'file' ? formatSize(file.size) : '-'}
-                        </div>
-                      </div>
-                    )}
-                  </For>
+                <Show when={props.listError}>
+                  {message => (
+                    <div class={styles.listError}>
+                      <span role="alert">{message()}</span>
+                      <button type="button" class={styles.actionButton} onClick={() => props.onListFiles(props.deviceUdid, currentPath())}>
+                        {t('common.retry')}
+                      </button>
+                    </div>
+                  )}
                 </Show>
+                <Show when={props.files?.length === 0 && !props.listError}>
+                  <div class={styles.emptyMessage}>{t('files.empty')}</div>
+                </Show>
+                <For each={sortedFiles()}>
+                  {(file) => (
+                    <div
+                      class={`${styles.tableRow} ${selectedItems().has(file.name) ? styles.selected : ''}`}
+                      onMouseDown={(e) => {
+                        if (isSelectMode() && e.button === 0) {
+                          e.preventDefault(); // Prevent text selection on shift-click
+                        }
+                      }}
+                      onClick={(e) => handleFileClick(file, e)}
+                      onContextMenu={(e) => handleFileContextMenu(e, file)}
+                      onTouchStart={() => handleFileTouchStartForContext(file)}
+                      onTouchEnd={cancelContextLongPress}
+                      onTouchMove={cancelContextLongPress}
+                    >
+                      <Show when={isSelectMode()}>
+                        <div class={styles.tableCell} style={{ width: '40px' }}>
+                          <input
+                            type="checkbox"
+                            class="themed-checkbox"
+                            checked={selectedItems().has(file.name)}
+                            onClick={(e) => e.stopPropagation()}
+                            onChange={(e) => {
+                              handleFileClick(file, e as any);
+                            }}
+                          />
+                        </div>
+                      </Show>
+                       <div class={`${styles.tableCell} ${styles.typeColumn}`}>
+                        <span class={styles.fileIconWrapper}>
+                          <span class={`${styles.fileIcon} ${isSelectedScript(file) ? styles.selectedFileIcon : ''}`}>
+                            {renderFileIcon(file.name, { isDirectory: file.type === 'directory' })}
+                          </span>
+                          <Show when={isSelectedScript(file)}>
+                            <span class={styles.selectionBadge}>
+                              <IconCircleCheck size={10} />
+                            </span>
+                          </Show>
+                        </span>
+                      </div>
+                      <div class={`${styles.tableCell} ${styles.nameColumn}`}>
+                        <span class={styles.fileName}>{file.name}</span>
+                      </div>
+                      <div class={`${styles.tableCell} ${styles.sizeColumn}`}>
+                        {file.type === 'file' ? formatSize(file.size) : '-'}
+                      </div>
+                    </div>
+                  )}
+                </For>
               </div>
             </Show>
           </div>
@@ -1039,7 +1110,7 @@ export default function DeviceFileBrowser(props: DeviceFileBrowserProps) {
             {t('files.select_script')}
           </ContextMenuButton>
         </Show>
-        <ContextMenuButton icon={<IconPen size={14} />} onClick={() => { handleRenameFile(contextMenuFile()!); closeContextMenu(); }}>
+        <ContextMenuButton icon={<IconPen size={14} />} disabled={!!props.listError} onClick={() => { handleRenameFile(contextMenuFile()!); closeContextMenu(); }}>
           {t('common.rename')}
         </ContextMenuButton>
         <Show when={contextMenuFile()?.type === 'file'}>
@@ -1053,7 +1124,10 @@ export default function DeviceFileBrowser(props: DeviceFileBrowserProps) {
           </ContextMenuButton>
         </Show>
         <ContextMenuDivider />
-        <ContextMenuButton icon={<IconTrash size={14} />} danger onClick={() => { handleDeleteFile(contextMenuFile()!); closeContextMenu(); }}>
+        <ContextMenuButton icon={<IconTrash size={14} />} danger disabled={!!props.listError} onClick={() => {
+          void handleDeleteFiles(contextMenuFile()!);
+          closeContextMenu();
+        }}>
           {t('common.delete')}
         </ContextMenuButton>
       </>

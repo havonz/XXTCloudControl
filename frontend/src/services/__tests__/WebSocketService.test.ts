@@ -487,7 +487,7 @@ describe('WebSocketService script message updates', () => {
     service.connect();
     const socket = FakeWebSocket.instances[0];
     socket.open();
-    socket.onmessage?.({ data: JSON.stringify({ type: 'control/devices', body: {} }) });
+    socket.onmessage?.({ data: JSON.stringify({ type: 'control/devices', body: { 'device-a': { cloudControl: { protocolVersion: 2 } } } }) });
     for (const reply of [
       { error: 'permission denied' }, { body: {} }, { body: [{ size: 123 }] },
     ]) {
@@ -500,6 +500,82 @@ describe('WebSocketService script message updates', () => {
     const request = JSON.parse(socket.sent.at(-1)!);
     socket.onmessage?.({ data: JSON.stringify({ type: 'file/get', requestId: request.body.requestId, udid: 'device-a', body: '' }) });
     await expect(empty).resolves.toBe('');
+    service.disconnect();
+  });
+
+  it('早期设备的空目录可以创建第一个文件，NFC 只用于重名判断', async () => {
+    vi.useFakeTimers();
+    const service = new WebSocketService('ws://127.0.0.1:46980/api/ws', 'password');
+    service.connect();
+    const socket = FakeWebSocket.instances[0];
+    socket.open();
+    const receive = (message: object) => socket.onmessage?.({ data: JSON.stringify(message) });
+    receive({ type: 'control/devices', body: { phone: { app: { license: 'X.X.T.' } } } });
+    const connection = service.getDeviceConnectionId('phone');
+    const reply = (type: string, body: unknown, error?: string) => {
+      const command = JSON.parse(socket.sent.at(-1)!).body;
+      expect(command.type).toBe(type);
+      receive({ type, udid: 'phone', requestId: command.requestId, body, error });
+    };
+    const name = 'cafe\u0301.txt';
+    const first = service.createEmptyFileAsync('phone', '/res', name, connection);
+    reply('file/list', {});
+    await vi.advanceTimersByTimeAsync(0);
+    expect(JSON.parse(socket.sent.at(-1)!).body.body).toEqual({ path: '/res/' + name, data: '' });
+    reply('file/put', { path: '/res/' + name });
+    await expect(first).resolves.toBe(true);
+
+    const duplicate = service.createEmptyFileAsync('phone', '/res', name, connection);
+    reply('file/list', [{ type: 'file', name }]);
+    await expect(duplicate).resolves.toBe(false);
+    const similar = service.createEmptyFileAsync('phone', '/res', 'café.txt', connection);
+    reply('file/list', [{ type: 'file', name }]);
+    await expect(similar).rejects.toThrow(translate('en-US', 'files.similar_name', { name }));
+    const denied = service.createEmptyFileAsync('phone', '/res', 'other.txt', connection);
+    reply('file/list', {}, 'permission denied');
+    await expect(denied).rejects.toThrow('permission denied');
+    expect(socket.sent.filter(message => JSON.parse(message).body?.type === 'file/put')).toHaveLength(1);
+    service.disconnect();
+  });
+
+  it('支持排他创建的设备只收一条创建命令，重名或异常回执不会触发覆盖写入', async () => {
+    vi.useFakeTimers();
+    const service = new WebSocketService('ws://127.0.0.1:46980/api/ws', 'password');
+    service.connect();
+    const socket = FakeWebSocket.instances[0];
+    socket.open();
+    const receive = (msg: object) => socket.onmessage?.({ data: JSON.stringify(msg) });
+    receive({ type: 'control/devices', body: { phone: { deviceSession: 17, cloudControl: { features: { exclusiveFileCreate: true } } } } });
+    const connection = service.getDeviceConnectionId('phone');
+    for (const [name, created] of [['café.txt', false], ['cafe\u0301.txt', true], ['notes.txt', undefined]] as const) {
+      const count = socket.sent.length;
+      const result = service.createEmptyFileAsync('phone', '/res', name, connection);
+      const command = JSON.parse(socket.sent.at(-1)!).body;
+      expect(command.type).toBe('file/put');
+      expect(command.body).toEqual({ path: '/res/' + name, createOnly: true });
+      receive({ type: 'file/put', udid: 'phone', requestId: command.requestId, body: { created } });
+      if (created === undefined) await expect(result).rejects.toThrow();
+      else await expect(result).resolves.toBe(created);
+      expect(socket.sent).toHaveLength(count + 1);
+    }
+    service.disconnect();
+  });
+
+  it('旧设备列出目录后换连接，不会在新连接上补发空文件', async () => {
+    vi.useFakeTimers();
+    const service = new WebSocketService('ws://127.0.0.1:46980/api/ws', 'password');
+    service.connect();
+    const socket = FakeWebSocket.instances[0];
+    socket.open();
+    const receive = (msg: object) => socket.onmessage?.({ data: JSON.stringify(msg) });
+    receive({ type: 'control/devices', body: { phone: { deviceSession: 41 } } });
+    const create = service.createEmptyFileAsync('phone', '/res', 'notes.txt', service.getDeviceConnectionId('phone'));
+    const check = JSON.parse(socket.sent.at(-1)!).body;
+    expect(check.type).toBe('file/list');
+    receive({ type: 'file/list', udid: 'phone', requestId: check.requestId, body: [] });
+    receive({ type: 'app/state', body: { system: { udid: 'phone' }, deviceSession: 42 } });
+    await expect(create).rejects.toThrow(translate('en-US', 'files.target_changed'));
+    expect(socket.sent.some(message => JSON.parse(message).body?.type === 'file/put')).toBe(false);
     service.disconnect();
   });
 

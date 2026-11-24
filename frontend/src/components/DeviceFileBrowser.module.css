@@ -24,6 +24,7 @@
   color: var(--text);
   border: 1px solid var(--border);
   overflow: hidden;
+  overflow-y: auto;
 }
 
 .header {
@@ -174,6 +175,8 @@
   background: var(--panel);
   font-size: 0.9rem;
   flex-wrap: wrap;
+  max-height: 20%;
+  overflow-y: auto;
   border-bottom: 1px solid var(--border);
 }
 
@@ -438,6 +441,7 @@
 .mainFileList {
   display: flex;
   flex-direction: column;
+  min-height: 4.5rem;
   overflow: hidden;
   padding: 0;
   border-radius: 8px;
@@ -615,6 +619,20 @@
   text-align: center;
   padding: 3rem;
   color: var(--text-muted);
+}
+
+.listError {
+  display: flex;
+  align-items: flex-start;
+  justify-content: center;
+  gap: 8px;
+  padding: 0.75rem;
+  overflow-wrap: anywhere;
+  color: var(--danger);
+}
+
+.listError .actionButton {
+  flex-shrink: 0;
 }
 
 .emptyMessage {

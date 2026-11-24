@@ -1,8 +1,9 @@
-import { createContext, useContext, createSignal, JSX, Show } from 'solid-js';
+import { createContext, createEffect, createMemo, useContext, createSignal, JSX, Show } from 'solid-js';
 import { GlobalDialog } from './GlobalDialog';
 import { useI18n } from '../i18n';
 
 type DialogType = 'alert' | 'confirm' | 'prompt' | 'select';
+export type DialogGuard = () => 'ready' | 'waiting' | 'expired';
 
 interface DialogOptions {
   title?: string;
@@ -17,12 +18,13 @@ interface DialogState extends DialogOptions {
   type: DialogType;
   isOpen: boolean;
   resolve: (value: any) => void;
+  guard?: DialogGuard;
 }
 
 interface DialogContextType {
   alert: (message: string, title?: string) => Promise<void>;
-  confirm: (message: string, title?: string) => Promise<boolean>;
-  prompt: (message: string, defaultValue?: string, title?: string) => Promise<string | null>;
+  confirm: (message: string, title?: string, guard?: DialogGuard) => Promise<boolean>;
+  prompt: (message: string, defaultValue?: string, title?: string, guard?: DialogGuard) => Promise<string | null>;
   select: (message: string, options: string[], defaultValue?: string, title?: string) => Promise<string | null>;
 }
 
@@ -49,19 +51,20 @@ export const DialogProvider = (props: { children: JSX.Element }) => {
     });
   };
 
-  const showConfirm = (message: string, title: string = t('dialog.confirm_title')): Promise<boolean> => {
+  const showConfirm = (message: string, title: string = t('dialog.confirm_title'), guard?: DialogGuard): Promise<boolean> => {
     return new Promise((resolve) => {
       setState({
         type: 'confirm',
         isOpen: true,
         title,
         message,
+        guard,
         resolve,
       });
     });
   };
 
-  const showPrompt = (message: string, defaultValue: string = '', title: string = t('dialog.prompt_title')): Promise<string | null> => {
+  const showPrompt = (message: string, defaultValue: string = '', title: string = t('dialog.prompt_title'), guard?: DialogGuard): Promise<string | null> => {
     return new Promise((resolve) => {
       setState({
         type: 'prompt',
@@ -69,6 +72,7 @@ export const DialogProvider = (props: { children: JSX.Element }) => {
         title,
         message,
         defaultValue,
+        guard,
         resolve,
       });
     });
@@ -90,9 +94,16 @@ export const DialogProvider = (props: { children: JSX.Element }) => {
 
   const handleClose = (value: any) => {
     const currentState = state();
-    setState({ ...currentState, isOpen: false });
+    setState({ ...currentState, isOpen: false, guard: undefined });
     currentState.resolve(value);
   };
+
+  const availability = createMemo(() => state().guard?.() ?? 'ready');
+  createEffect(() => {
+    if (availability() === 'expired') {
+      handleClose(state().type === 'confirm' ? false : null);
+    }
+  });
 
   return (
     <DialogContext.Provider value={{ alert: showAlert, confirm: showConfirm, prompt: showPrompt, select: showSelect }}>
@@ -104,6 +115,7 @@ export const DialogProvider = (props: { children: JSX.Element }) => {
           message={state().message}
           defaultValue={state().defaultValue}
           options={state().options}
+          confirmDisabled={availability() !== 'ready'}
           onClose={handleClose}
         />
       </Show>

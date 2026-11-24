@@ -10,6 +10,7 @@ interface GlobalDialogProps {
   message: string;
   defaultValue?: string;
   options?: string[];
+  confirmDisabled?: boolean;
   onClose: (value: any) => void;
 }
 
@@ -35,6 +36,7 @@ export const GlobalDialog: Component<GlobalDialogProps> = (props) => {
   });
 
   const handleConfirm = () => {
+    if (props.confirmDisabled) return;
     if (props.type === 'prompt' || props.type === 'select') {
       props.onClose(inputValue());
     } else if (props.type === 'confirm') {
@@ -121,7 +123,7 @@ export const GlobalDialog: Component<GlobalDialogProps> = (props) => {
               {t('common.cancel')}
             </button>
           </Show>
-          <button class={`${styles.btn} ${styles.confirmBtn}`} onClick={handleConfirm}>
+          <button class={`${styles.btn} ${styles.confirmBtn}`} disabled={props.confirmDisabled} onClick={handleConfirm}>
             {t('common.confirm')}
           </button>
         </div>

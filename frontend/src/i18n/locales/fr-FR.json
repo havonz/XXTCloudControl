@@ -35,6 +35,7 @@
     "none": "Aucun",
     "paste": "Coller",
     "refresh": "Actualiser",
+    "retry": "Réessayer",
     "rename": "Renommer",
     "save": "Enregistrer",
     "select": "Sélectionner",
@@ -637,6 +638,7 @@
     "read_failed": "Échec de la lecture : {msg}",
     "save_failed": "Échec de l’enregistrement : {msg}",
     "connection_changed": "L’appareil s’est reconnecté. Copiez les modifications à conserver, puis rouvrez le fichier.",
+    "target_changed": "L’appareil s’est reconnecté. Relancez l’opération.",
     "open_failed": "Échec de l’ouverture : {msg}",
     "upload_failed": "Échec du téléversement : {msg}",
     "upload_item_failed": "Impossible de téléverser {name} : {msg}",
@@ -667,6 +669,7 @@
     "new_file_prompt": "Saisissez le nom du fichier",
     "invalid_file_name": "Le nom du fichier ne peut pas contenir / ou \\ ni être « . » ou « .. ».",
     "exists": "Le fichier « {name} » existe déjà.",
+    "similar_name": "Sur cet appareil, XXTouch risque de considérer ce nom et « {name} » comme un seul fichier. Choisissez un autre nom ou mettez XXTouch à jour sur l’appareil et réessayez.",
     "edit_title": "Modifier : {name}",
     "preview": "Aperçu",
     "selected_files": {
