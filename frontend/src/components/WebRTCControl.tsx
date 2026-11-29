@@ -10,9 +10,11 @@ import {
   type GlobalHardwareKeyboardState,
   type WebSocketService,
 } from '../services/WebSocketService';
+import { clipboardImageUrl, copyClipboardImage, copyClipboardText, readPastedImage } from '../utils/clipboard';
+import { localizeApiError } from '../utils/apiError';
 import { getDeviceHttpPort } from '../utils/device';
 import { MultiTouchSessionManager, type TouchPoint } from '../utils/multiTouchSession';
-import { debugLog, debugWarn } from '../utils/debugLogger';
+import { debugLog } from '../utils/debugLogger';
 import { getNormalizedVideoCoordinates } from '../utils/videoCoordinates';
 import { createRemoteMouseMoveBatcher, getRemoteKeyFromCode } from '../utils/remoteInput';
 import {
@@ -105,10 +107,12 @@ export default function WebRTCControl(props: WebRTCControlProps) {
   let webrtcHardwareKeyboardConnectIssued = false;
 
   // 剪贴板模态框状态
+  let clipboardRevision = 0;
+  const [clipboardError, setClipboardError] = createSignal('');
   const [clipboardModalOpen, setClipboardModalOpen] = createSignal(false);
   const [clipboardMode, setClipboardMode] = createSignal<'read' | 'write'>('read');
   const [clipboardContent, setClipboardContent] = createSignal<string>(''); // 文本内容
-  const [clipboardImageData, setClipboardImageData] = createSignal<string | null>(null);
+  const [clipboardImageSrc, setClipboardImageSrc] = createSignal<string | null>(null);
   
   // 移动端侧边栏状态
   const [mobileSettingsOpen, setMobileSettingsOpen] = createSignal(false);
@@ -124,7 +128,7 @@ export default function WebRTCControl(props: WebRTCControlProps) {
   const [wheelBrakeReversePx, setWheelBrakeReversePx] = createSignal<number>(loadSavedWheelNumber(RC_WHEEL_BRAKE_REVERSE_PX_KEY, 'brakeReversePx'));
   
   const mainBackdropClose = createBackdropClose(() => handleClose());
-  const clipboardBackdropClose = createBackdropClose(() => setClipboardModalOpen(false));
+  const clipboardBackdropClose = createBackdropClose(closeClipboard);
 
   // 获取设备的 HTTP 端口图片数据
   const [clipboardLoading, setClipboardLoading] = createSignal(false);
@@ -603,23 +607,24 @@ export default function WebRTCControl(props: WebRTCControlProps) {
             debugLog('webrtc', '[WebRTC] Setting remote stream signal');
             setRemoteStream(stream);
           },
-          onClipboard: (contentType, content) => {
-            // 收到设备端剪贴板内容
+          onClipboard: (contentType, content, mimeType) => {
+            if (webrtcService !== service || !clipboardModalOpen() || clipboardMode() !== 'read' || !clipboardLoading()) return;
             setClipboardLoading(false);
             if (contentType === 'text') {
               setClipboardContent(content);
-              setClipboardImageData(null);
+              setClipboardImageSrc(null);
             } else if (contentType === 'image') {
-              setClipboardImageData(content);
+              setClipboardImageSrc(content ? clipboardImageUrl(content, mimeType) : null);
               setClipboardContent('');
             }
           },
           onClipboardError: (error) => {
-            // 剪贴板读取错误
+            if (webrtcService !== service || !clipboardModalOpen() || clipboardMode() !== 'read' || !clipboardLoading()) return;
+            setClipboardError(error);
             setClipboardLoading(false);
             console.error('Clipboard error:', error);
             setClipboardContent('');
-            setClipboardImageData(null);
+            setClipboardImageSrc(null);
           },
           onDataChannelOpen: () => {
             if (webrtcService === service && isHardwareKeyboardCapable(device.udid)) {
@@ -691,6 +696,7 @@ export default function WebRTCControl(props: WebRTCControlProps) {
 
   // 停止 WebRTC 连接
   const stopStream = async () => {
+    closeClipboard();
     cleanupTouchState();
     wheelBatcher.clear();
     releaseAllForwardedKeyboardKeys();
@@ -1241,11 +1247,11 @@ export default function WebRTCControl(props: WebRTCControlProps) {
   function handleClipboardShortcut(shortcutKey: 'c' | 'x' | 'v'): void {
     prepareClipboardShortcut(shortcutKey);
     if (shortcutKey === 'c') {
-      handleCopyFromDevice();
+      void readDeviceClipboard('copy');
       return;
     }
     if (shortcutKey === 'x') {
-      handleCutFromDevice();
+      void readDeviceClipboard('cut');
       return;
     }
     handlePasteToDevice();
@@ -1263,7 +1269,7 @@ export default function WebRTCControl(props: WebRTCControlProps) {
 
   function focusClipboardTextarea(): void {
     const textarea = clipboardTextareaRef;
-    if (!textarea || !clipboardModalOpen() || clipboardMode() !== 'write' || clipboardImageData()) {
+    if (!textarea || !clipboardModalOpen() || clipboardMode() !== 'write' || clipboardImageSrc()) {
       return;
     }
 
@@ -1318,7 +1324,8 @@ export default function WebRTCControl(props: WebRTCControlProps) {
     // 检测拷贝/剪切/粘贴快捷键
     const clipboardShortcutKey = getClipboardShortcutKey(e);
     if (clipboardShortcutKey && hasClipboardShortcutModifier(e)) {
-      e.preventDefault();
+      // 保留系统粘贴动作，弹窗可直接接收这次快捷键附带的文本或图片。
+      if (clipboardShortcutKey !== 'v') e.preventDefault();
       handleClipboardShortcut(clipboardShortcutKey);
       return;
     }
@@ -1369,184 +1376,146 @@ export default function WebRTCControl(props: WebRTCControlProps) {
 
   const handleLockScreen = () => sendSynchronizedKeyPress('lock');
 
-  // 剪贴板处理 - 打开读取模态框
-  const handleCopyFromDevice = () => {
-    setClipboardMode('read');
-    setClipboardContent('');
-    setClipboardImageData(null);
-    setClipboardLoading(true);
-    setClipboardModalOpen(true);
-    
-    // 使用 clipboard_request 触发设备端的拷贝操作
-    // 设备端会执行 Cmd+C 并自动读取剪贴板内容返回
-    if (webrtcService) {
-      webrtcService.sendClipboardRequest('copy');
-    } else {
-      // 如果没有 DataChannel，直接读取剪贴板
-      const currentDevice = selectedControlDevice();
-      if (currentDevice && props.webSocketService) {
-        props.webSocketService.readClipboard([currentDevice]);
-      }
-    }
-  };
+  function closeClipboard() {
+    ++clipboardRevision;
+    setClipboardModalOpen(false);
+  }
 
-  // 剪贴板处理 - 剪切（打开读取模态框）
-  const handleCutFromDevice = () => {
-    setClipboardMode('read');
+  function openClipboard(mode: 'read' | 'write') {
+    ++clipboardRevision;
+    setClipboardError('');
     setClipboardContent('');
-    setClipboardImageData(null);
-    setClipboardLoading(true);
+    setClipboardImageSrc(null);
+    setClipboardMode(mode);
+    setClipboardLoading(mode === 'read');
     setClipboardModalOpen(true);
-    
-    // 使用 clipboard_request 触发设备端的剪切操作
-    // 设备端会执行 Cmd+X 并自动读取剪贴板内容返回
-    if (webrtcService) {
-      webrtcService.sendClipboardRequest('cut');
-    } else {
-      // 如果没有 DataChannel，直接读取剪贴板
-      const currentDevice = selectedControlDevice();
-      if (currentDevice && props.webSocketService) {
-        props.webSocketService.readClipboard([currentDevice]);
-      }
-    }
-  };
+  }
 
-  // 剪贴板处理 - 打开写入模态框
+  async function readDeviceClipboard(operation: 'copy' | 'cut') {
+    openClipboard('read');
+    const revision = clipboardRevision;
+    try {
+      if (webrtcService?.sendClipboardRequest(operation)) return;
+      const ws = props.webSocketService;
+      const device = selectedControlDevice();
+      if (!ws || !device) throw new Error(t('websocket.not_connected'));
+      const reply = await ws.sendCommandAsync([device], 'pasteboard/read');
+      if (revision !== clipboardRevision || selectedControlDevice() !== device) return;
+      if (reply.error || reply.errorCode) throw new Error(localizeApiError(reply, t, t('common.failed')).message);
+      const { uti, data } = reply.body ?? {};
+      if (typeof data !== 'string') throw new Error(t('files.invalid_response'));
+      if (uti === 'public.image' || uti === 'public.png' || uti === 'public.jpeg') {
+        setClipboardImageSrc(data ? clipboardImageUrl(data) : null);
+      } else if (uti === 'public.utf8-plain-text') {
+        // 兼容历史客户端使用该 UTI 回传 Base64 文本。
+        try { setClipboardContent(decodeURIComponent(escape(atob(data)))); }
+        catch { setClipboardContent(data); }
+      } else {
+        setClipboardContent(data);
+      }
+    } catch (error) {
+      if (revision === clipboardRevision) setClipboardError(error instanceof Error ? error.message : t('common.failed'));
+    }
+    if (revision === clipboardRevision) setClipboardLoading(false);
+  }
+
   const handlePasteToDevice = () => {
-    setClipboardMode('write');
-    setClipboardContent('');
-    setClipboardImageData(null);
-    setClipboardLoading(false);
-    setClipboardModalOpen(true);
+    openClipboard('write');
     scheduleClipboardTextareaFocus();
   };
 
-  // 剪贴板模态框 - 发送到设备
-  const handleSendClipboardToDevices = () => {
+  const handleSendClipboardToDevices = async () => {
+    if (clipboardLoading()) return;
     const text = clipboardContent();
-    const imageData = clipboardImageData();
-    
-    if (!text && !imageData) return;
-    
-    if (text) {
-      // 1. 发送到当前设备 (via DataChannel)
-      if (webrtcService) {
-        webrtcService.sendPasteCommand(text);
+    const src = clipboardImageSrc();
+    if (!text && !src) return;
+    const ws = props.webSocketService;
+    const service = webrtcService;
+    const device = selectedControlDevice();
+    const peers = getTargetDevices();
+    const revision = clipboardRevision;
+    setClipboardLoading(true);
+    setClipboardError('');
+    try {
+      if (!ws || !device) throw new Error(t('websocket.not_connected'));
+      if (src) {
+        const uti = src.startsWith('data:image/jpeg;') ? 'public.jpeg' : 'public.png';
+        const data = src.slice(src.indexOf(',') + 1);
+        const reply = await ws.sendCommandAsync([device], 'pasteboard/write', { uti, data });
+        if (reply.error || reply.errorCode) throw new Error(localizeApiError(reply, t, t('common.failed')).message);
+        if (revision !== clipboardRevision || selectedControlDevice() !== device) return;
+        if (peers.length) void ws.writeClipboard(peers, uti, data);
+        // 大图写入可能超过一次按键间隔，等当前设备确认再粘贴，避免粘到旧内容。
+        if (service && service === webrtcService) {
+          service.sendKeyCommand('command', 'down');
+          service.sendKeyCommand('v', 'press');
+          service.sendKeyCommand('command', 'up');
+        }
+      } else {
+        if (!service?.sendPasteCommand(text)) {
+          const reply = await ws.sendCommandAsync([device], 'pasteboard/write', { uti: 'public.plain-text', data: text });
+          if (reply.error || reply.errorCode) throw new Error(localizeApiError(reply, t, t('common.failed')).message);
+          if (revision !== clipboardRevision || selectedControlDevice() !== device) return;
+        }
+        if (peers.length) void ws.writeClipboard(peers, 'public.plain-text', text);
       }
-      // 2. 如果开启同步控制，发送到其他设备 (via WebSocket)
-      const targetDevices = getTargetDevices();
-      if (targetDevices.length > 0 && props.webSocketService) {
-        const base64Text = btoa(unescape(encodeURIComponent(text)));
-        props.webSocketService.writeClipboard(targetDevices, 'public.utf8-plain-text', base64Text);
-      }
-    } else if (imageData) {
-      // 图片通过 WS 发送到所有设备
-      const allDevices = syncControl()
-        ? props.selectedDevices().map(d => d.udid)
-        : [selectedControlDevice()].filter(Boolean) as string[];
-      if (allDevices.length > 0 && props.webSocketService) {
-        props.webSocketService.writeClipboard(allDevices, 'public.png', imageData);
-        
-        // 写入剪贴板后触发 Cmd+V 粘贴
-        setTimeout(() => {
-          if (webrtcService) {
-            webrtcService.sendKeyCommand('command', 'down');
-            webrtcService.sendKeyCommand('v', 'down');
-            setTimeout(() => {
-              webrtcService?.sendKeyCommand('v', 'up');
-              webrtcService?.sendKeyCommand('command', 'up');
-            }, 50);
-          }
-        }, 300);
-      }
+      if (revision === clipboardRevision) closeClipboard();
+    } catch (error) {
+      if (revision === clipboardRevision) setClipboardError(error instanceof Error ? error.message : t('common.failed'));
+    } finally {
+      if (revision === clipboardRevision) setClipboardLoading(false);
     }
-    
-    setClipboardModalOpen(false);
   };
 
-  // 剪贴板模态框 - 拷贝到系统剪贴板
   const handleCopyToSystemClipboard = async () => {
-    const text = clipboardContent();
-    const imageData = clipboardImageData();
-    
-    // 尝试使用现代 Clipboard API（需要安全上下文）
-    if (navigator.clipboard && window.isSecureContext) {
-      try {
-        if (text) {
-          await navigator.clipboard.writeText(text);
-          setClipboardModalOpen(false);
-          return;
-        } else if (imageData) {
-          // 尝试拷贝图片到剪贴板
-          const response = await fetch(`data:image/png;base64,${imageData}`);
-          const blob = await response.blob();
-          await navigator.clipboard.write([new ClipboardItem({ 'image/png': blob })]);
-          setClipboardModalOpen(false);
-          return;
-        }
-      } catch (error) {
-        debugWarn('webrtc', 'Clipboard API 失败，尝试 fallback:', error);
-      }
-    }
-    
-    // Fallback：使用 document.execCommand（适用于非安全上下文）
-    if (text) {
-      try {
-        const textarea = document.createElement('textarea');
-        textarea.value = text;
-        textarea.style.position = 'fixed';
-        textarea.style.left = '-9999px';
-        textarea.style.top = '-9999px';
-        document.body.appendChild(textarea);
-        textarea.focus();
-        textarea.select();
-        const success = document.execCommand('copy');
-        document.body.removeChild(textarea);
-        if (success) {
-          setClipboardModalOpen(false);
-          return;
-        }
-      } catch (error) {
-        console.error('execCommand 拷贝失败:', error);
-      }
-    }
-    
-    // 如果都失败了，提示用户手动拷贝
-    if (imageData) {
-      alert(t('remote.copy_image_unsupported'));
-    } else {
-      alert(t('remote.copy_text_failed'));
+    const src = clipboardImageSrc();
+    const revision = clipboardRevision;
+    try {
+      if (src) await copyClipboardImage(src);
+      else await copyClipboardText(clipboardContent());
+      if (revision === clipboardRevision) closeClipboard();
+    } catch {
+      if (revision === clipboardRevision) setClipboardError(t(src ? 'remote.copy_image_unsupported' : 'remote.copy_text_failed'));
     }
   };
 
-  // 处理粘贴事件 (在写入模式下)
-  const handleClipboardPaste = (e: ClipboardEvent) => {
-    const items = e.clipboardData?.items;
-    if (!items) return;
-    
-    for (const item of items) {
-      if (item.type.startsWith('image/')) {
-        e.preventDefault();
-        e.stopPropagation();
-        const blob = item.getAsFile();
-        if (blob) {
-          const reader = new FileReader();
-          reader.onload = (event) => {
-            const result = event.target?.result as string;
-            // 去掉 data:image/...;base64, 前缀
-            const base64 = result.split(',')[1];
-            setClipboardImageData(base64);
-            setClipboardContent('');
-          };
-          reader.readAsDataURL(blob);
-          return;
-        }
-      }
+  const handleClipboardPaste = async (e: ClipboardEvent) => {
+    if (e.defaultPrevented || !props.isOpen || !clipboardModalOpen() || clipboardMode() !== 'write' || !e.clipboardData) return;
+    const file = Array.from(e.clipboardData.files).find(file => file.type.startsWith('image/'))
+      ?? Array.from(e.clipboardData.items).find(item => item.kind === 'file' && item.type.startsWith('image/'))?.getAsFile();
+    if (!file) {
+      if (e.target === clipboardTextareaRef) return;
+      const text = e.clipboardData.getData('text/plain');
+      if (!text) return;
+      e.preventDefault();
+      ++clipboardRevision;
+      setClipboardError('');
+      setClipboardLoading(false);
+      setClipboardImageSrc(null);
+      setClipboardContent(text);
+      return;
+    }
+    e.preventDefault();
+    const revision = ++clipboardRevision;
+    setClipboardLoading(true);
+    setClipboardError('');
+    try {
+      const src = await readPastedImage(file);
+      if (revision !== clipboardRevision) return;
+      setClipboardImageSrc(src);
+      setClipboardContent('');
+    } catch {
+      if (revision === clipboardRevision) setClipboardError(t('files.read_failed', { msg: file.name || file.type }));
+    } finally {
+      if (revision === clipboardRevision) setClipboardLoading(false);
     }
   };
 
   const handleClearClipboardImage = () => {
-    setClipboardImageData(null);
+    ++clipboardRevision;
+    setClipboardLoading(false);
+    setClipboardError('');
+    setClipboardImageSrc(null);
     scheduleClipboardTextareaFocus();
   };
 
@@ -1618,7 +1587,7 @@ export default function WebRTCControl(props: WebRTCControlProps) {
   });
 
   createEffect(() => {
-    if (clipboardModalOpen() && clipboardMode() === 'write' && !clipboardImageData()) {
+    if (clipboardModalOpen() && clipboardMode() === 'write' && !clipboardImageSrc()) {
       scheduleClipboardTextareaFocus();
     }
   });
@@ -1653,6 +1622,7 @@ export default function WebRTCControl(props: WebRTCControlProps) {
   onMount(() => {
     window.addEventListener('keydown', handleKeyDown);
     window.addEventListener('keyup', handleKeyUp);
+    window.addEventListener('paste', handleClipboardPaste);
     
     // 初始化 ResizeObserver 监听容器尺寸
     if (videoContainerRef) {
@@ -1725,27 +1695,7 @@ export default function WebRTCControl(props: WebRTCControlProps) {
         }
         return;
       }
-      if (message.type === 'pasteboard/read' && message.body) {
-        setClipboardLoading(false);
-        const { uti, data } = message.body;
-        if (uti === 'public.utf8-plain-text' && data) {
-          // 解码 base64 文本
-          try {
-            const text = decodeURIComponent(escape(atob(data)));
-            setClipboardContent(text);
-            setClipboardImageData(null);
-          } catch {
-            setClipboardContent(data);
-          }
-        } else if (uti?.includes('image') || uti === 'public.png' || uti === 'public.jpeg') {
-          setClipboardContent('');
-          setClipboardImageData(data);
-        } else if (data) {
-          // 尝试直接显示为文本
-          setClipboardContent(data);
-          setClipboardImageData(null);
-        }
-      }
+
     });
     
     onCleanup(() => {
@@ -1783,6 +1733,7 @@ export default function WebRTCControl(props: WebRTCControlProps) {
     }
     window.removeEventListener('keydown', handleKeyDown);
     window.removeEventListener('keyup', handleKeyUp);
+    window.removeEventListener('paste', handleClipboardPaste);
     if (keyboardIndicatorTimeout) clearTimeout(keyboardIndicatorTimeout);
   });
 
@@ -2186,7 +2137,7 @@ export default function WebRTCControl(props: WebRTCControlProps) {
                   <button class={`${styles.deviceButton} ${styles.btnWarning}`} onClick={handleLockScreen} title={t('remote.lock')}>
                     <IconLock size={14} /> {t('remote.lock')}
                   </button>
-                  <button class={`${styles.deviceButton} ${styles.btnSuccess}`} onClick={handleCopyFromDevice} title={t('remote.copy_from_device')}>
+                  <button class={`${styles.deviceButton} ${styles.btnSuccess}`} onClick={() => void readDeviceClipboard('copy')} title={t('remote.copy_from_device')}>
                     <IconCopy size={14} /> {t('common.copy')}
                   </button>
                   <Show when={hardwareKeyboardTargetsResolved() && hardwareKeyboardStates().length > 0}>
@@ -2218,7 +2169,7 @@ export default function WebRTCControl(props: WebRTCControlProps) {
           <div class={styles.clipboardModal} onMouseDown={(e) => e.stopPropagation()}>
             <div class={styles.clipboardModalHeader}>
               <h4>{clipboardMode() === 'read' ? <><IconCopy size={14} /> {t('remote.device_clipboard')}</> : <><IconPaste size={14} /> {t('remote.write_clipboard')}</>}</h4>
-              <button class={styles.closeButton} onClick={() => setClipboardModalOpen(false)}>✕</button>
+              <button class={styles.closeButton} onClick={closeClipboard}>✕</button>
             </div>
             
             <div class={styles.clipboardModalContent}>
@@ -2227,7 +2178,7 @@ export default function WebRTCControl(props: WebRTCControlProps) {
                 <Show when={clipboardLoading()}>
                   <div class={styles.clipboardLoading}>{t('remote.reading_clipboard')}</div>
                 </Show>
-                <Show when={!clipboardLoading() && !clipboardContent() && !clipboardImageData()}>
+                <Show when={!clipboardError() && !clipboardLoading() && !clipboardContent() && !clipboardImageSrc()}>
                   <div class={styles.clipboardEmpty}>{t('remote.clipboard_empty')}</div>
                 </Show>
                 <Show when={!clipboardLoading() && clipboardContent()}>
@@ -2235,30 +2186,34 @@ export default function WebRTCControl(props: WebRTCControlProps) {
                     <pre class={styles.clipboardText}>{clipboardContent()}</pre>
                   </div>
                 </Show>
-                <Show when={!clipboardLoading() && clipboardImageData()}>
+                <Show when={!clipboardLoading() && clipboardImageSrc()}>
                   <div class={styles.clipboardPreview}>
-                    <img src={`data:image/png;base64,${clipboardImageData()}`} alt={t('remote.clipboard_image')} class={styles.clipboardImage} />
+                    <img src={clipboardImageSrc()!} alt={t('remote.clipboard_image')} class={styles.clipboardImage} />
                   </div>
                 </Show>
               </Show>
 
               <Show when={clipboardMode() === 'write'}>
                 {/* 写入模式：输入区域 */}
-                <div class={styles.clipboardInputArea} onPaste={handleClipboardPaste}>
-                  <Show when={!clipboardImageData()}>
+                <div class={styles.clipboardInputArea}>
+                  <Show when={!clipboardImageSrc()}>
                     <textarea 
                       ref={clipboardTextareaRef}
                       class={styles.clipboardTextarea}
                       placeholder={t('remote.clipboard_placeholder')}
                       value={clipboardContent()}
-                      onInput={(e) => setClipboardContent(e.currentTarget.value)}
-                      onPaste={handleClipboardPaste}
+                      onInput={(e) => {
+                        ++clipboardRevision;
+                        setClipboardLoading(false);
+                        setClipboardError('');
+                        setClipboardContent(e.currentTarget.value);
+                      }}
                       rows={5}
                     />
                   </Show>
-                  <Show when={clipboardImageData()}>
+                  <Show when={clipboardImageSrc()}>
                     <div class={styles.clipboardImagePreview}>
-                      <img src={`data:image/png;base64,${clipboardImageData()}`} alt={t('remote.image_to_send')} />
+                      <img src={clipboardImageSrc()!} alt={t('remote.image_to_send')} />
                       <button class={styles.clipboardClearImage} onClick={handleClearClipboardImage}>✕ {t('common.clear')}</button>
                     </div>
                   </Show>
@@ -2271,12 +2226,13 @@ export default function WebRTCControl(props: WebRTCControlProps) {
               </Show>
             </div>
 
+            <Show when={clipboardError()}><p role="alert">{clipboardError()}</p></Show>
             <div class={styles.clipboardModalActions}>
               <Show when={clipboardMode() === 'read'}>
                 <button 
                   class={`${styles.actionButton} ${styles.startButton}`}
                   onClick={handleCopyToSystemClipboard}
-                  disabled={clipboardLoading() || (!clipboardContent() && !clipboardImageData())}
+                  disabled={clipboardLoading() || (!clipboardContent() && !clipboardImageSrc())}
                 >
                   <IconPaste size={14} /> {t('remote.copy_to_clipboard')}
                 </button>
@@ -2285,12 +2241,12 @@ export default function WebRTCControl(props: WebRTCControlProps) {
                 <button 
                   class={`${styles.actionButton} ${styles.startButton}`}
                   onClick={handleSendClipboardToDevices}
-                  disabled={!clipboardContent() && !clipboardImageData()}
+                  disabled={clipboardLoading() || (!clipboardContent() && !clipboardImageSrc())}
                 >
                   <IconPaperPlane size={14} /> {t('files.send_to_device')}
                 </button>
               </Show>
-              <button class={`${styles.actionButton} ${styles.stopButton}`} onClick={() => setClipboardModalOpen(false)}>
+              <button class={`${styles.actionButton} ${styles.stopButton}`} onClick={closeClipboard}>
                 {t('common.cancel')}
               </button>
             </div>

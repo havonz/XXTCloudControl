@@ -181,6 +181,30 @@ describe('WebRTCService polling lifecycle', () => {
     expect(unsubscribe).toHaveBeenCalledTimes(1);
   });
 
+  it.each(['content', 'data'])('剪贴板按序拼接 %s 分块，忽略重复块并保留图片类型', field => {
+    vi.useFakeTimers();
+    const onClipboard = vi.fn();
+    const service = new WebRTCService(createWebSocketService(), 'device-1', 'password', { onClipboard });
+    const channel = { readyState: 'open', send: vi.fn(), close: vi.fn(), onmessage: null as RTCDataChannel['onmessage'] };
+    (service as any).dataChannel = channel;
+    (service as any).setupDataChannel();
+    try {
+      expect(service.sendClipboardRequest('copy')).toBe(true);
+      expect(JSON.parse(channel.send.mock.calls[0][0])).toMatchObject({ clipboardVersion: 2, operation: 'copy' });
+      const chunk = (chunkIndex: number, part: string) => (channel as any).onmessage({ data: JSON.stringify({
+        type: 'clipboard_chunk', messageId: 'image-1', contentType: 'image', mimeType: 'image/jpeg',
+        totalChunks: 2, chunkIndex, [field]: part,
+      }) });
+      chunk(1, 'second');
+      chunk(1, 'duplicate');
+      expect(onClipboard).not.toHaveBeenCalled();
+      chunk(0, 'first');
+      expect(onClipboard).toHaveBeenCalledExactlyOnceWith('image', 'firstsecond', 'image/jpeg');
+    } finally {
+      service.cleanup();
+    }
+  });
+
   it('hardware_keyboard_state 不要求设备端返回 supported 字段', () => {
     vi.useFakeTimers();
     const onHardwareKeyboardState = vi.fn();

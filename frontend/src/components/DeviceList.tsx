@@ -1,3 +1,4 @@
+import { copyClipboardText } from '../utils/clipboard';
 import RuntimeSettingsModal from './RuntimeSettingsModal';
 import type { RuntimeTarget } from './RuntimeSettingsForm';
 import { Component, createSignal, For, Accessor, Show, createEffect, createMemo, JSX, onMount, onCleanup, lazy, untrack } from 'solid-js';
@@ -964,29 +965,16 @@ const DeviceList: Component<DeviceListProps> = (props) => {
   };
 
 
-  // Copy to clipboard function
   const copyToClipboard = async (text: string, type: string) => {
     try {
-      await navigator.clipboard.writeText(text);
+      await copyClipboardText(text);
       showToastMessage(t('device_list.copied_to_clipboard', { type }));
-    } catch (err) {
-      console.error('Failed to copy to clipboard:', err);
-      try {
-        // Fallback for older browsers
-        const textArea = document.createElement('textarea');
-        textArea.value = text;
-        document.body.appendChild(textArea);
-        textArea.select();
-        document.execCommand('copy');
-        document.body.removeChild(textArea);
-        showToastMessage(t('device_list.copied_to_clipboard', { type }));
-      } catch (fallbackErr) {
-        console.error('Fallback copy failed:', fallbackErr);
-        showToastMessage(t('device_list.copy_failed'));
-      }
+    } catch (error) {
+      console.error('Failed to copy to clipboard:', error);
+      showToastMessage(t('device_list.copy_failed'));
     }
   };
-  
+
   // Show toast notification
   const showToastMessage = (message: string) => {
     toast.showInfo(message);

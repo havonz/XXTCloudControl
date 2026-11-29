@@ -38,7 +38,7 @@ export interface WebRTCServiceEvents {
   onKicked?: () => void;
   onError?: (error: string) => void;
   onTrack?: (stream: MediaStream) => void;
-  onClipboard?: (contentType: 'text' | 'image', content: string) => void;
+  onClipboard?: (contentType: 'text' | 'image', content: string, mimeType?: string) => void;
   onClipboardError?: (error: string) => void;
   onDataChannelOpen?: () => void;
   onHardwareKeyboardState?: (state: HardwareKeyboardState) => void;
@@ -56,14 +56,17 @@ interface ClipboardChunkMessage {
   messageId: string;
   chunkIndex: number;
   totalChunks: number;
-  data: string;
-  contentType: string;
+  content?: string;
+  data?: string;
+  contentType: 'text' | 'image';
+  mimeType?: string;
 }
 
 interface ClipboardChunkState {
-  chunks: string[];
+  chunks: Map<number, string>;
   total: number;
-  received: number;
+  contentType: 'text' | 'image';
+  mimeType?: string;
 }
 
 export class WebRTCService {
@@ -505,8 +508,8 @@ export class WebRTCService {
   /**
    * 通过 DataChannel 发送粘贴命令
    */
-  sendPasteCommand(text: string): void {
-    this.sendDataChannelCommand({
+  sendPasteCommand(text: string): boolean {
+    return this.sendDataChannelCommand({
       type: 'paste',
       text
     });
@@ -516,9 +519,10 @@ export class WebRTCService {
    * 通过 DataChannel 发送剪贴板请求（拷贝或剪切）
    * @param operation 'copy' 或 'cut'
    */
-  sendClipboardRequest(operation: 'copy' | 'cut'): void {
-    this.sendDataChannelCommand({
+  sendClipboardRequest(operation: 'copy' | 'cut'): boolean {
+    return this.sendDataChannelCommand({
       type: 'clipboard_request',
+      clipboardVersion: 2,
       operation
     });
   }
@@ -552,11 +556,11 @@ export class WebRTCService {
     return this.dataChannel?.readyState === 'open';
   }
 
-  private sendDataChannelCommand(command: object): void {
+  private sendDataChannelCommand(command: object): boolean {
     const channel = this.dataChannel;
-    if (channel?.readyState === 'open') {
-      channel.send(JSON.stringify(command));
-    }
+    if (channel?.readyState !== 'open') return false;
+    channel.send(JSON.stringify(command));
+    return true;
   }
 
   private setupDataChannel(): void {
@@ -575,7 +579,9 @@ export class WebRTCService {
         const data = JSON.parse(event.data);
         if (data.type === 'clipboard') {
           // 剪贴板内容响应
-          this.events.onClipboard?.(data.contentType, data.content || '');
+          if ((data.contentType === 'image' || data.contentType === 'text') && typeof data.content === 'string') {
+            this.events.onClipboard?.(data.contentType, data.content, data.mimeType);
+          }
         } else if (data.type === 'clipboard_chunk') {
           // 分块剪贴板数据处理
           this.handleClipboardChunk(data);
@@ -605,22 +611,25 @@ export class WebRTCService {
   private clipboardChunks: Map<string, ClipboardChunkState> = new Map();
 
   private handleClipboardChunk(data: ClipboardChunkMessage): void {
-    const { messageId, chunkIndex, totalChunks, data: chunkData, contentType } = data;
-    
-    if (!this.clipboardChunks.has(messageId)) {
-      this.clipboardChunks.set(messageId, { chunks: new Array(totalChunks).fill(''), total: totalChunks, received: 0 });
+    const { messageId, chunkIndex, totalChunks, contentType, mimeType } = data;
+    const part = data.content ?? data.data;
+    if (typeof messageId !== 'string' || !messageId || typeof part !== 'string'
+      || (contentType !== 'text' && contentType !== 'image')
+      || !Number.isSafeInteger(totalChunks) || !Number.isSafeInteger(chunkIndex)
+      || chunkIndex < 0 || chunkIndex >= totalChunks) return;
+
+    let entry = this.clipboardChunks.get(messageId);
+    if (!entry) {
+      entry = { chunks: new Map(), total: totalChunks, contentType, mimeType };
+      this.clipboardChunks.set(messageId, entry);
     }
-    
-    const entry = this.clipboardChunks.get(messageId)!;
-    if (entry.chunks[chunkIndex] === '' && chunkData !== '') {
-      entry.received++;
-    }
-    entry.chunks[chunkIndex] = chunkData;
-    
-    if (entry.received === entry.total) {
-      const fullContent = entry.chunks.join('');
+    if (entry.total !== totalChunks || entry.contentType !== contentType || entry.chunks.has(chunkIndex)) return;
+    entry.chunks.set(chunkIndex, part);
+    if (entry.chunks.size === entry.total) {
       this.clipboardChunks.delete(messageId);
-      this.events.onClipboard?.(contentType as 'text' | 'image', fullContent);
+      const chunks = entry.chunks;
+      const fullContent = Array.from({ length: entry.total }, (_, index) => chunks.get(index)).join('');
+      this.events.onClipboard?.(contentType, fullContent, entry.mimeType);
     }
   }
 
@@ -639,6 +648,7 @@ export class WebRTCService {
       return;
     }
     this.isDestroyed = true;
+    this.clipboardChunks.clear();
 
     // 停止轮询
     this.stopPolling();

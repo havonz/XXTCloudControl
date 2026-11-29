@@ -1,3 +1,4 @@
+import { copyClipboardText } from '../utils/clipboard';
 import { createSignal, onCleanup, onMount, Show } from 'solid-js';
 import { Portal } from 'solid-js/web';
 import { authFetch } from '../services/httpAuth';
@@ -40,7 +41,7 @@ export default function MCPAccessModal(props: { endpoint: string; onClose: () =>
 
   async function copy(input: HTMLInputElement | HTMLTextAreaElement) {
     try {
-      await navigator.clipboard.writeText(input.value);
+      await copyClipboardText(input.value);
       setMessage(t('common.success'));
     } catch {
       input.focus();

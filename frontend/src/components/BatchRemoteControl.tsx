@@ -2246,6 +2246,7 @@ export default function BatchRemoteControl(props: BatchRemoteControlProps) {
   };
 
   const handlePaste = () => {
+    releaseActiveKeyboardRoutes();
     setShowPasteModal(true);
   };
 
@@ -2397,12 +2398,11 @@ export default function BatchRemoteControl(props: BatchRemoteControlProps) {
 
   // 键盘事件处理
   const handleKeyDown = (e: KeyboardEvent) => {
-    if (isTextInputTarget(e.target)) {
-      if (e.key === 'Escape' && showPasteModal()) {
-        setShowPasteModal(false);
-      }
+    if (showPasteModal()) {
+      if (e.key === 'Escape') setShowPasteModal(false);
       return;
     }
+    if (isTextInputTarget(e.target)) return;
 
     // ESC 键关闭面板
     if (e.key === 'Escape') {
@@ -2443,7 +2443,7 @@ export default function BatchRemoteControl(props: BatchRemoteControlProps) {
   };
 
   const handleKeyUp = (e: KeyboardEvent) => {
-    if (isTextInputTarget(e.target)) return;
+    if (showPasteModal() || isTextInputTarget(e.target)) return;
     if (!props.isOpen || checkedDevices().size === 0) return;
 
     const deviceKey = getRemoteKeyFromCode(e.code)?.toUpperCase();
@@ -3162,6 +3162,7 @@ export default function BatchRemoteControl(props: BatchRemoteControlProps) {
             <div class={styles.pasteModal} onClick={(e) => e.stopPropagation()}>
               <h4>{t('remote.paste_title')}</h4>
               <textarea
+                ref={el => queueMicrotask(() => { if (el.isConnected) el.focus(); })}
                 class={styles.pasteTextarea}
                 placeholder={t('remote.paste_placeholder')}
                 value={pasteText()}
