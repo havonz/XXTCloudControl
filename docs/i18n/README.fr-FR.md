@@ -594,7 +594,8 @@ Le serveur avertit le contrôleur :
 ```json
 {
   "type": "device/disconnect",
-  "body": "udid"
+  "body": "udid",
+  "deviceSession": 42
 }
 ```
 

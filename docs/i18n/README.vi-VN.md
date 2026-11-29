@@ -594,7 +594,8 @@ Máy chủ thông báo cho bộ điều khiển:
 ```json
 {
   "type": "device/disconnect",
-  "body": "udid"
+  "body": "udid",
+  "deviceSession": 42
 }
 ```
 
