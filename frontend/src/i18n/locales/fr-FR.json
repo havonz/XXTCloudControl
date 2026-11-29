@@ -804,6 +804,7 @@
     },
     "device_clipboard": "Presse-papiers de l’appareil",
     "write_clipboard": "Écrire dans le presse-papiers",
+    "clipboard_control_unavailable": "La connexion de contrôle n’est pas encore prête. L’opération n’a pas été effectuée. Réessayez dans un instant.",
     "reading_clipboard": "Lecture du presse-papiers de l’appareil…",
     "clipboard_empty": "Le presse-papiers de l’appareil est vide ou contient un format non pris en charge",
     "clipboard_image": "Image du presse-papiers",

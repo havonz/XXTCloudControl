@@ -678,6 +678,7 @@
     "sync_count": "同步 {count} 台",
     "device_clipboard": "设备剪贴板内容",
     "write_clipboard": "写入剪贴板",
+    "clipboard_control_unavailable": "控制连接尚未就绪，本次操作未执行。请稍后重试。",
     "reading_clipboard": "正在读取设备剪贴板...",
     "clipboard_empty": "设备剪贴板为空或不支持的内容类型",
     "clipboard_image": "剪贴板图片",

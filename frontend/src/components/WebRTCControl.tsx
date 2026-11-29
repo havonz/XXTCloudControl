@@ -108,6 +108,9 @@ export default function WebRTCControl(props: WebRTCControlProps) {
 
   // 剪贴板模态框状态
   let clipboardRevision = 0;
+  let activeClipboardRead: number | undefined;
+  let queuedClipboardRead: 'copy' | 'cut' | undefined;
+  let clipboardReadTimer: ReturnType<typeof setTimeout> | undefined;
   const [clipboardError, setClipboardError] = createSignal('');
   const [clipboardModalOpen, setClipboardModalOpen] = createSignal(false);
   const [clipboardMode, setClipboardMode] = createSignal<'read' | 'write'>('read');
@@ -590,6 +593,12 @@ export default function WebRTCControl(props: WebRTCControlProps) {
           },
           onDisconnected: () => {
             if (webrtcService !== service) return;
+            if (clipboardModalOpen() && clipboardMode() === 'read' && clipboardLoading()) {
+              queuedClipboardRead = undefined;
+              clearTimeout(clipboardReadTimer);
+              setClipboardLoading(false);
+              setClipboardError(t('websocket.operation_unconfirmed'));
+            }
             setConnectionState('disconnected');
             setWebrtcHardwareKeyboard(null);
             setWebrtcHardwareKeyboardPending(false);
@@ -608,23 +617,10 @@ export default function WebRTCControl(props: WebRTCControlProps) {
             setRemoteStream(stream);
           },
           onClipboard: (contentType, content, mimeType) => {
-            if (webrtcService !== service || !clipboardModalOpen() || clipboardMode() !== 'read' || !clipboardLoading()) return;
-            setClipboardLoading(false);
-            if (contentType === 'text') {
-              setClipboardContent(content);
-              setClipboardImageSrc(null);
-            } else if (contentType === 'image') {
-              setClipboardImageSrc(content ? clipboardImageUrl(content, mimeType) : null);
-              setClipboardContent('');
-            }
+            if (webrtcService === service) finishClipboardRead(contentType, content, mimeType);
           },
-          onClipboardError: (error) => {
-            if (webrtcService !== service || !clipboardModalOpen() || clipboardMode() !== 'read' || !clipboardLoading()) return;
-            setClipboardError(error);
-            setClipboardLoading(false);
-            console.error('Clipboard error:', error);
-            setClipboardContent('');
-            setClipboardImageSrc(null);
+          onClipboardError: error => {
+            if (webrtcService === service) finishClipboardRead('error', error);
           },
           onDataChannelOpen: () => {
             if (webrtcService === service && isHardwareKeyboardCapable(device.udid)) {
@@ -675,6 +671,7 @@ export default function WebRTCControl(props: WebRTCControlProps) {
         },
         httpPort
       );
+      activeClipboardRead = undefined;
       webrtcService = service;
 
       const options: WebRTCStartOptions = {
@@ -697,6 +694,7 @@ export default function WebRTCControl(props: WebRTCControlProps) {
   // 停止 WebRTC 连接
   const stopStream = async () => {
     closeClipboard();
+    activeClipboardRead = undefined;
     cleanupTouchState();
     wheelBatcher.clear();
     releaseAllForwardedKeyboardKeys();
@@ -1377,11 +1375,15 @@ export default function WebRTCControl(props: WebRTCControlProps) {
   const handleLockScreen = () => sendSynchronizedKeyPress('lock');
 
   function closeClipboard() {
+    clearTimeout(clipboardReadTimer);
+    queuedClipboardRead = undefined;
     ++clipboardRevision;
     setClipboardModalOpen(false);
   }
 
   function openClipboard(mode: 'read' | 'write') {
+    clearTimeout(clipboardReadTimer);
+    queuedClipboardRead = undefined;
     ++clipboardRevision;
     setClipboardError('');
     setClipboardContent('');
@@ -1391,32 +1393,48 @@ export default function WebRTCControl(props: WebRTCControlProps) {
     setClipboardModalOpen(true);
   }
 
-  async function readDeviceClipboard(operation: 'copy' | 'cut') {
+  function readDeviceClipboard(operation: 'copy' | 'cut') {
     openClipboard('read');
-    const revision = clipboardRevision;
+    clipboardReadTimer = setTimeout(() => {
+      // 超时不代表设备没执行。保留已发送的请求，迟到的回包只用于释放通道。
+      queuedClipboardRead = undefined;
+      setClipboardLoading(false);
+      setClipboardError(t('websocket.request_timeout'));
+    }, 10000);
+    if (activeClipboardRead !== undefined) {
+      queuedClipboardRead = operation;
+    } else {
+      sendClipboardRead(operation);
+    }
+  }
+
+  function sendClipboardRead(operation: 'copy' | 'cut') {
+    activeClipboardRead = clipboardRevision;
     try {
       if (webrtcService?.sendClipboardRequest(operation)) return;
-      const ws = props.webSocketService;
-      const device = selectedControlDevice();
-      if (!ws || !device) throw new Error(t('websocket.not_connected'));
-      const reply = await ws.sendCommandAsync([device], 'pasteboard/read');
-      if (revision !== clipboardRevision || selectedControlDevice() !== device) return;
-      if (reply.error || reply.errorCode) throw new Error(localizeApiError(reply, t, t('common.failed')).message);
-      const { uti, data } = reply.body ?? {};
-      if (typeof data !== 'string') throw new Error(t('files.invalid_response'));
-      if (uti === 'public.image' || uti === 'public.png' || uti === 'public.jpeg') {
-        setClipboardImageSrc(data ? clipboardImageUrl(data) : null);
-      } else if (uti === 'public.utf8-plain-text') {
-        // 兼容历史客户端使用该 UTI 回传 Base64 文本。
-        try { setClipboardContent(decodeURIComponent(escape(atob(data)))); }
-        catch { setClipboardContent(data); }
-      } else {
-        setClipboardContent(data);
-      }
     } catch (error) {
-      if (revision === clipboardRevision) setClipboardError(error instanceof Error ? error.message : t('common.failed'));
+      console.error('Clipboard request failed:', error);
     }
-    if (revision === clipboardRevision) setClipboardLoading(false);
+    finishClipboardRead('error', t('remote.clipboard_control_unavailable'));
+  }
+
+  function finishClipboardRead(type: 'text' | 'image' | 'error', content: string, mimeType?: string) {
+    const revision = activeClipboardRead;
+    activeClipboardRead = undefined;
+    if (revision === undefined || !clipboardModalOpen() || clipboardMode() !== 'read' || !clipboardLoading()) return;
+    // 旧设备不回传请求编号。等上一次操作返回，再发送当前弹窗的操作。
+    if (queuedClipboardRead) {
+      const next = queuedClipboardRead;
+      queuedClipboardRead = undefined;
+      sendClipboardRead(next);
+      return;
+    }
+    if (revision !== clipboardRevision) return;
+    clearTimeout(clipboardReadTimer);
+    setClipboardLoading(false);
+    if (type === 'error') setClipboardError(content);
+    else if (type === 'text') setClipboardContent(content);
+    else if (content) setClipboardImageSrc(clipboardImageUrl(content, mimeType));
   }
 
   const handlePasteToDevice = () => {
@@ -1441,10 +1459,10 @@ export default function WebRTCControl(props: WebRTCControlProps) {
       if (src) {
         const uti = src.startsWith('data:image/jpeg;') ? 'public.jpeg' : 'public.png';
         const data = src.slice(src.indexOf(',') + 1);
+        if (peers.length) void ws.writeClipboard(peers, uti, data);
         const reply = await ws.sendCommandAsync([device], 'pasteboard/write', { uti, data });
         if (reply.error || reply.errorCode) throw new Error(localizeApiError(reply, t, t('common.failed')).message);
         if (revision !== clipboardRevision || selectedControlDevice() !== device) return;
-        if (peers.length) void ws.writeClipboard(peers, uti, data);
         // 大图写入可能超过一次按键间隔，等当前设备确认再粘贴，避免粘到旧内容。
         if (service && service === webrtcService) {
           service.sendKeyCommand('command', 'down');

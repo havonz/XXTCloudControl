@@ -678,6 +678,7 @@
     "sync_count": "Sincronizar {count} dispositivos",
     "device_clipboard": "Conteúdo da área de transferência do dispositivo",
     "write_clipboard": "Gravar na área de transferência",
+    "clipboard_control_unavailable": "A conexão de controle ainda não está pronta. A operação não foi realizada. Tente novamente em instantes.",
     "reading_clipboard": "Lendo a área de transferência do dispositivo...",
     "clipboard_empty": "A área de transferência do dispositivo está vazia ou contém conteúdo incompatível",
     "clipboard_image": "Imagem da área de transferência",

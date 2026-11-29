@@ -678,6 +678,7 @@
     "sync_count": "{count} 台を同期",
     "device_clipboard": "デバイスのクリップボード内容",
     "write_clipboard": "クリップボードに書き込む",
+    "clipboard_control_unavailable": "制御接続の準備ができていないため、操作を実行できませんでした。しばらくしてからもう一度お試しください。",
     "reading_clipboard": "デバイスのクリップボードを読み取り中...",
     "clipboard_empty": "デバイスのクリップボードが空か、対応していない内容です",
     "clipboard_image": "クリップボード画像",

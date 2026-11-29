@@ -804,6 +804,7 @@
     },
     "device_clipboard": "Bảng nhớ tạm của thiết bị",
     "write_clipboard": "Ghi vào bảng nhớ tạm",
+    "clipboard_control_unavailable": "Kết nối điều khiển chưa sẵn sàng nên thao tác chưa được thực hiện. Vui lòng thử lại sau.",
     "reading_clipboard": "Đang đọc bảng nhớ tạm của thiết bị...",
     "clipboard_empty": "Bảng nhớ tạm của thiết bị đang trống hoặc chứa nội dung không được hỗ trợ",
     "clipboard_image": "Ảnh trong bảng nhớ tạm",

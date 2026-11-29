@@ -16,6 +16,7 @@ const webRTCMockState = vi.hoisted(() => ({
     sendKeyCommand: ReturnType<typeof vi.fn>;
     sendTouchCommand: ReturnType<typeof vi.fn>;
     sendHardwareKeyboardCommand: ReturnType<typeof vi.fn>;
+    sendClipboardRequest: ReturnType<typeof vi.fn>;
     stopStream: ReturnType<typeof vi.fn>;
   }>,
 }));
@@ -29,7 +30,7 @@ vi.mock('../../services/WebRTCService', () => ({
     sendTouchCommand = vi.fn();
     sendWheelCommand = vi.fn();
     sendPasteCommand = vi.fn();
-    sendClipboardCommand = vi.fn();
+    sendClipboardRequest = vi.fn(() => true);
     setFrameRate = vi.fn(async () => {});
     setResolution = vi.fn(async () => {});
     startStream = vi.fn(async () => {
@@ -70,6 +71,7 @@ class WebSocketServiceMock {
   touchUpMultipleNormalized = vi.fn();
   sendWheelCommandMultipleNormalized = vi.fn();
   writeClipboard = vi.fn();
+  sendCommandAsync = vi.fn();
 
   onMessage(listener: (message: any) => void) {
     this.listeners.add(listener);
@@ -290,6 +292,86 @@ describe('硬件键盘实时控制', () => {
     vi.restoreAllMocks();
     vi.unstubAllGlobals();
     document.body.innerHTML = '';
+  });
+
+  it('关闭再复制时隔离旧弹窗的成功和失败回包', async () => {
+    const ws = new WebSocketServiceMock();
+    const { service, host, dispose } = await mountConnectedInputControl('single', ws);
+    try {
+      for (const oldResult of ['success', 'error']) {
+        clickButton('复制');
+        clickButton('取消');
+        clickButton('复制');
+        expect(service.sendClipboardRequest).toHaveBeenCalledTimes(1);
+        if (oldResult === 'success') service.events.onClipboard('text', '苹果');
+        else service.events.onClipboardError('上一次读取失败');
+        expect(service.sendClipboardRequest).toHaveBeenCalledTimes(2);
+        expect(host.textContent).not.toContain('苹果');
+        expect(host.textContent).not.toContain('上一次读取失败');
+        service.events.onClipboard('text', '香蕉');
+        expect(host.querySelector('pre')?.textContent).toBe('香蕉');
+        clickButton('取消');
+        service.sendClipboardRequest.mockClear();
+      }
+    } finally {
+      dispose();
+    }
+  });
+
+  it('排队的剪切超时后不会被迟到的回包触发', async () => {
+    const { service, host, dispose } = await mountConnectedInputControl('single', new WebSocketServiceMock());
+    vi.useFakeTimers();
+    try {
+      clickButton('复制');
+      clickButton('取消');
+      window.dispatchEvent(new KeyboardEvent('keydown', { code: 'KeyX', key: 'x', metaKey: true, bubbles: true }));
+      vi.advanceTimersByTime(10000);
+      expect(host.querySelector('[role="alert"]')?.textContent).toBe('请求超时');
+      service.events.onClipboard('text', '迟到的内容');
+      expect(host.querySelector('pre')).toBeNull();
+      expect(service.sendClipboardRequest.mock.calls).toEqual([['copy']]);
+      clickButton('取消');
+      clickButton('复制');
+      expect(service.sendClipboardRequest.mock.calls).toEqual([['copy'], ['copy']]);
+    } finally {
+      vi.useRealTimers();
+      dispose();
+    }
+  });
+
+  it('控制通道未就绪时明确提示剪切未执行', async () => {
+    const ws = new WebSocketServiceMock();
+    const { service, host, dispose } = await mountConnectedInputControl('single', ws);
+    try {
+      service.sendClipboardRequest.mockReturnValue(false);
+      window.dispatchEvent(new KeyboardEvent('keydown', { code: 'KeyX', key: 'x', metaKey: true, bubbles: true }));
+      expect(service.sendClipboardRequest).toHaveBeenCalledWith('cut');
+      expect(ws.sendCommandAsync).not.toHaveBeenCalled();
+      expect(host.querySelector('[role="alert"]')?.textContent).toContain('本次操作未执行');
+    } finally {
+      dispose();
+    }
+  });
+
+  it('主设备写入失败时其他同步设备仍收到一次图片', async () => {
+    const ws = new WebSocketServiceMock();
+    const { service, host, dispose } = await mountConnectedInputControl('single', ws);
+    try {
+      ws.sendCommandAsync.mockResolvedValue({ error: '主设备写入失败' });
+      clickButton('粘贴');
+      const event = new Event('paste', { bubbles: true, cancelable: true });
+      Object.defineProperty(event, 'clipboardData', { value: {
+        files: [new File(['sample'], 'sample.png', { type: 'image/png' })],
+      } });
+      host.querySelector('textarea')!.dispatchEvent(event);
+      await vi.waitFor(() => expect(host.querySelector('img[src^="data:image/png"]')).toBeTruthy());
+      clickButton('发送到设备');
+      await vi.waitFor(() => expect(host.querySelector('[role="alert"]')?.textContent).toBe('主设备写入失败'));
+      expect(ws.writeClipboard).toHaveBeenCalledExactlyOnceWith(['mirror'], 'public.png', btoa('sample'));
+      expect(service.sendKeyCommand).not.toHaveBeenCalled();
+    } finally {
+      dispose();
+    }
   });
 
   it('单控同步目标在按下后移除时向原目标补发 key up', async () => {

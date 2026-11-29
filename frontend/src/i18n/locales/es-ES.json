@@ -804,6 +804,7 @@
     },
     "device_clipboard": "Portapapeles del dispositivo",
     "write_clipboard": "Escribir en el portapapeles",
+    "clipboard_control_unavailable": "La conexión de control aún no está lista. No se ha realizado la operación. Inténtalo de nuevo en unos instantes.",
     "reading_clipboard": "Leyendo el portapapeles del dispositivo...",
     "clipboard_empty": "El portapapeles está vacío o contiene un formato no compatible",
     "clipboard_image": "Imagen del portapapeles",

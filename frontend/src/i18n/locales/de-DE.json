@@ -801,6 +801,7 @@
     },
     "device_clipboard": "Gerätezwischenablage",
     "write_clipboard": "In Zwischenablage schreiben",
+    "clipboard_control_unavailable": "Die Steuerungsverbindung ist noch nicht bereit. Der Vorgang wurde nicht ausgeführt. Versuchen Sie es gleich noch einmal.",
     "reading_clipboard": "Gerätezwischenablage wird gelesen…",
     "clipboard_empty": "Die Gerätezwischenablage ist leer oder enthält nicht unterstützte Inhalte",
     "clipboard_image": "Bild aus der Zwischenablage",

@@ -678,6 +678,7 @@
     "sync_count": "Sync {count} device(s)",
     "device_clipboard": "Device Clipboard",
     "write_clipboard": "Write Clipboard",
+    "clipboard_control_unavailable": "The control connection is not ready. The operation was not performed. Try again shortly.",
     "reading_clipboard": "Reading device clipboard...",
     "clipboard_empty": "Device clipboard is empty or contains unsupported content",
     "clipboard_image": "Clipboard image",

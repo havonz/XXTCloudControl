@@ -678,6 +678,7 @@
     "sync_count": "기기 {count}대 동기화",
     "device_clipboard": "기기 클립보드 내용",
     "write_clipboard": "클립보드 쓰기",
+    "clipboard_control_unavailable": "제어 연결이 아직 준비되지 않아 작업을 수행하지 못했습니다. 잠시 후 다시 시도하세요.",
     "reading_clipboard": "기기 클립보드 읽는 중...",
     "clipboard_empty": "기기 클립보드가 비어 있거나 지원되지 않는 내용이 들어 있습니다",
     "clipboard_image": "클립보드 이미지",

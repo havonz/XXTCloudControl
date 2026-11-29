@@ -678,6 +678,7 @@
     "sync_count": "同步 {count} 台裝置",
     "device_clipboard": "裝置剪貼簿內容",
     "write_clipboard": "寫入剪貼簿",
+    "clipboard_control_unavailable": "控制連線尚未就緒，本次操作未執行。請稍後再試。",
     "reading_clipboard": "正在讀取裝置剪貼簿...",
     "clipboard_empty": "裝置剪貼簿為空或包含不支援的內容",
     "clipboard_image": "剪貼簿圖片",
