@@ -24,6 +24,19 @@ const absoluteURL = (href: string) => new URL(href, Astro.site);
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <script is:inline>
+      (() => {
+        const system = matchMedia('(prefers-color-scheme: dark)');
+        const apply = () => {
+          let theme;
+          try { theme = localStorage.getItem('xxt-release-theme'); } catch {}
+          document.documentElement.dataset.themeMode = theme === 'light' || theme === 'dark' ? theme : 'system';
+          document.documentElement.dataset.theme = theme === 'dark' || theme === 'light' ? theme : system.matches ? 'dark' : 'light';
+        };
+        apply();
+        system.addEventListener('change', apply);
+      })();
+    </script>
     <title>{title}</title>
     <meta name="description" content={description} />
     {alternates.map((alternate) => (

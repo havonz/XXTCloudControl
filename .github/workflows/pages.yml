@@ -30,6 +30,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'release' && github.event.repository.default_branch || github.sha }}
 
       - name: Setup Pages
         uses: actions/configure-pages@v5
@@ -39,19 +41,49 @@ jobs:
         with:
           node-version: 20
           cache: npm
-          cache-dependency-path: site/package-lock.json
+          cache-dependency-path: |
+            site/package-lock.json
+            frontend/package-lock.json
 
       - name: Install dependencies
         working-directory: site
         run: npm ci
 
-      - name: Build site
+      - name: Resolve release metadata
         working-directory: site
         env:
           GITHUB_TOKEN: ${{ github.token }}
           RELEASE_REPOSITORY: ${{ github.repository }}
           RELEASE_TAG: ${{ (github.event_name == 'workflow_dispatch' && inputs.release_tag) || github.event.client_payload.release_tag || github.event.release.tag_name || '' }}
-        run: npm run build
+        run: npm run fetch:release
+
+      - name: Resolve console revision
+        id: console
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          ref=$(jq -er 'if (.commit // "") != "" then .commit else .version end' site/src/generated/latest-release.json)
+          sha=$(gh api "repos/$GITHUB_REPOSITORY/commits/$ref" --jq .sha)
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout released console
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.console.outputs.sha }}
+          path: release-source
+          sparse-checkout: |
+            frontend
+            assets
+
+      - name: Install released console dependencies
+        working-directory: release-source/frontend
+        run: npm ci
+
+      - name: Build site and console
+        working-directory: site
+        env:
+          PREVIEW_FRONTEND: ${{ github.workspace }}/release-source/frontend
+        run: npm run build:site
 
       - name: Upload Pages artifact
         uses: actions/upload-pages-artifact@v3

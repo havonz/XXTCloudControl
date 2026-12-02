@@ -1,0 +1,454 @@
+---
+import SiteLayout from '../layouts/SiteLayout.astro';
+import latest from '../generated/latest-release.json';
+import logo from '../../../assets/XXTCloudControl.svg?url';
+import { docsURLForLocale, releaseCopy, type SiteLocale } from '../i18n';
+
+interface Props {
+  locale?: SiteLocale;
+  detectLocale?: boolean;
+}
+
+const { locale = 'zh-CN', detectLocale } = Astro.props;
+const text = releaseCopy[locale];
+const docsHomeUrl = docsURLForLocale(locale);
+const releaseVersion = latest.version || '-';
+const dockerTag = releaseVersion === '-' ? 'latest' : releaseVersion;
+const assets = Array.isArray(latest.assets) ? latest.assets : [];
+
+const formatReleaseDateTime = (raw?: string): string => {
+  if (!raw) return '';
+  const date = new Date(raw);
+  if (Number.isNaN(date.getTime())) return '';
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `${date.getUTCFullYear()}/${pad(date.getUTCMonth() + 1)}/${pad(date.getUTCDate())} ${pad(date.getUTCHours())}:${pad(date.getUTCMinutes())}:${pad(date.getUTCSeconds())}`;
+};
+
+const sizeFormatter = new Intl.NumberFormat(locale, { maximumFractionDigits: 1 });
+const formatSize = (bytes?: number) => {
+  if (!bytes || !Number.isFinite(bytes)) return '';
+  return `${sizeFormatter.format(bytes / (1024 * 1024))} MB`;
+};
+
+const findAsset = (os: string, arch: string) =>
+  assets.find((item) => item.name.endsWith(`-${os}-${arch}.zip`));
+
+const osGroups = [
+  {
+    key: 'macos',
+    os: 'darwin',
+    label: text.dlMacLabel,
+    sub: text.dlMacSub,
+    items: [
+      { arch: 'arm64', label: text.dlMacArm64, asset: findAsset('darwin', 'arm64') },
+      { arch: 'amd64', label: text.dlMacAmd64, asset: findAsset('darwin', 'amd64') }
+    ].filter((entry) => entry.asset)
+  },
+  {
+    key: 'windows',
+    os: 'windows',
+    label: text.dlWinLabel,
+    sub: text.dlWinSub,
+    items: [
+      { arch: 'amd64', label: text.dlWinAmd64, asset: findAsset('windows', 'amd64') },
+      { arch: 'arm64', label: text.dlWinArm64, asset: findAsset('windows', 'arm64') }
+    ].filter((entry) => entry.asset)
+  },
+  {
+    key: 'linux',
+    os: 'linux',
+    label: text.dlLinuxLabel,
+    sub: text.dlLinuxSub,
+    items: [
+      { arch: 'amd64', label: text.dlLinuxAmd64, asset: findAsset('linux', 'amd64') },
+      { arch: 'arm64', label: text.dlLinuxArm64, asset: findAsset('linux', 'arm64') }
+    ].filter((entry) => entry.asset)
+  }
+].filter((group) => group.items.length > 0);
+
+const publishedAtFormatted = formatReleaseDateTime(latest.publishedAt || latest.buildTime);
+
+const miniDevices = [
+  { name: 'iPhone-001', ip: '192.0.2.1', running: true, selected: true },
+  { name: 'iPhone-002', ip: '192.0.2.2', running: true, selected: true },
+  { name: 'iPhone-003', ip: '192.0.2.3', running: false, selected: false },
+  { name: 'iPhone-004', ip: '192.0.2.4', running: true, selected: false }
+];
+
+const dockerSnippets = {
+  compose: `curl -LO https://raw.githubusercontent.com/havonz/XXTCloudControl/main/docker-compose.yml
+docker compose up -d`,
+  ghcr: `docker run -d \\
+  --name xxtcloudcontrol \\
+  -p 46980:46980 \\
+  -p 43478:43478/tcp -p 43478:43478/udp \\
+  -v xxtcc-data:/app/data \\
+  -e XXTCC_PASSWORD=12345678 \\
+  --restart unless-stopped \\
+  ghcr.io/havonz/xxtcloudcontrol:${dockerTag}`,
+  hub: `docker run -d \\
+  --name xxtcloudcontrol \\
+  -p 46980:46980 \\
+  -p 43478:43478/tcp -p 43478:43478/udp \\
+  -v xxtcc-data:/app/data \\
+  -e XXTCC_PASSWORD=12345678 \\
+  --restart unless-stopped \\
+  havonz/xxtcloudcontrol:${dockerTag}`
+};
+---
+
+<SiteLayout locale={locale} page="download" detectLocale={detectLocale}>
+  <div data-download-page>
+    <section class="dl-hero">
+      <h1 class="dl-hero-title">{text.dlHeroTitle}</h1>
+      <p class="dl-hero-sub">{text.dlHeroSubtitle}</p>
+      <div class="dl-version-meta">
+        <code class="dl-version-chip">{releaseVersion}</code>
+        {publishedAtFormatted && <span class="dl-date-text">{publishedAtFormatted}</span>}
+      </div>
+    </section>
+
+    <!-- 服务端二进制包（Qoder 风格：左平台选择器 + 右迷你预览） -->
+    <section class="dl-section">
+      <h2 class="dl-section-label">{text.dlSectionDesktop}</h2>
+
+      {osGroups.length === 0 ? (
+        <div class="dl-empty">{text.noAssets}</div>
+      ) : (
+        <div class="dl-split-card">
+          <div class="dl-split-left">
+            <div class="dl-app-head">
+              <img src={logo} alt="" width="38" height="38" class="dl-app-icon" />
+              <div>
+                <h3 class="dl-app-title">{text.dlCardTitle}</h3>
+                <p class="dl-app-desc">{text.dlCardDesc}</p>
+              </div>
+            </div>
+
+            <div class="dl-inline-links">
+              <a href={docsHomeUrl} target="_blank" rel="noopener noreferrer">{text.dlLearnMore} ↗</a>
+              <a href={latest.releaseUrl} target="_blank" rel="noopener noreferrer">{text.dlReleaseNotes} ↗</a>
+            </div>
+
+            <!-- 紧凑纵向平台选择器（支持当前系统自动展开与一键 SHA256 复制） -->
+            <div class="dl-platform-list">
+              {osGroups.map((group) => (
+                <div class="dl-os-group" data-os-group={group.key}>
+                  <button
+                    type="button"
+                    class="dl-platform-row"
+                    aria-expanded="false"
+                    data-os-row={group.key}
+                    data-os-toggle
+                  >
+                    <div class="dl-row-left">
+                      {group.key === 'macos' && (
+                        <svg viewBox="0 0 24 24" class="dl-os-svg" fill="currentColor" aria-hidden="true">
+                          <path d="M18.71 19.5c-.83 1.24-1.71 2.45-3.05 2.47-1.34.03-1.77-.79-3.29-.79-1.53 0-2 .77-3.27.82-1.31.05-2.3-1.32-3.14-2.53C4.25 17 2.94 12.45 4.7 9.39c.87-1.52 2.43-2.48 4.12-2.51 1.28-.02 2.5.87 3.29.87.78 0 2.26-1.07 3.81-.91.65.03 2.47.26 3.64 1.98-.09.06-2.17 1.28-2.15 3.81.03 3.02 2.65 4.03 2.68 4.04-.03.07-.42 1.44-1.38 2.83M15.96 6.32c.64-.78 1.08-1.86.96-2.94-.93.04-2.06.62-2.72 1.4-.58.68-1.1 1.79-.96 2.84 1.04.08 2.09-.52 2.72-1.3z" />
+                        </svg>
+                      )}
+                      {group.key === 'windows' && (
+                        <svg viewBox="0 0 24 24" class="dl-os-svg" fill="currentColor" aria-hidden="true">
+                          <path d="M3 5.557 10.354 4.5v7.075H3V5.557zm8.246-1.19L21 3v8.575h-9.754V4.367zM3 12.425h7.354V19.5L3 18.443v-6.018zm8.246 0H21V21l-9.754-1.367v-7.208z" />
+                        </svg>
+                      )}
+                      {group.key === 'linux' && (
+                        <svg
+                          viewBox="0 0 24 24"
+                          class="dl-os-svg"
+                          fill="none"
+                          stroke="currentColor"
+                          stroke-width="1.8"
+                          stroke-linecap="round"
+                          stroke-linejoin="round"
+                          aria-hidden="true"
+                        >
+                          <rect x="3" y="4" width="18" height="14" rx="2.5" />
+                          <path d="M7 9l3 2.5L7 14" />
+                          <path d="M12.5 14H17" />
+                          <path d="M8 21h8" />
+                          <path d="M12 18v3" />
+                        </svg>
+                      )}
+                      <div class="dl-row-copy">
+                        <span class="dl-row-name">
+                          {group.label}
+                          <span class="dl-current-tag" hidden data-os-badge>{text.dlCurrentSystemBadge}</span>
+                        </span>
+                        <span class="dl-row-sub">{group.sub}</span>
+                      </div>
+                    </div>
+                    <div class="dl-row-right">
+                      <svg viewBox="0 0 16 16" class="dl-chevron-svg" aria-hidden="true">
+                        <path d="m4 6 4 4 4-4" />
+                      </svg>
+                    </div>
+                  </button>
+
+                  <div class="dl-arch-popover" hidden data-os-menu>
+                    {group.items.map(({ arch, label, asset }) => (
+                      asset && (
+                        <div class="dl-arch-row">
+                          <a
+                            href={asset.downloadUrl}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            class="dl-arch-item"
+                            data-platform={`${group.os}-${arch}`}
+                          >
+                            <span>{label}</span>
+                            <span class="dl-arch-right">
+                              <span class="dl-row-size">{formatSize(asset.sizeBytes)}</span>
+                              <svg viewBox="0 0 24 24" class="dl-arrow-svg" aria-hidden="true">
+                                <path d="M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2 -2v-2" />
+                                <path d="M7 11l5 5l5 -5" />
+                                <path d="M12 4l0 12" />
+                              </svg>
+                            </span>
+                          </a>
+                          <button
+                            type="button"
+                            class="dl-sha-btn"
+                            data-copy={asset.sha256}
+                            data-default={text.shaLabel}
+                            data-done={text.copiedBtn}
+                            data-manual={text.copyManuallyPrompt}
+                            title={asset.sha256 ? `${text.shaLabel}: ${asset.sha256}` : undefined}
+                            disabled={!asset.sha256}
+                          >
+                            {text.shaLabel}
+                          </button>
+                        </div>
+                      )
+                    ))}
+                  </div>
+                </div>
+              ))}
+            </div>
+          </div>
+
+          <!-- 右侧：纯网页渲染的精巧控制台缩略预览 -->
+          <div class="dl-split-right" aria-hidden="true">
+            <div class="mini-console">
+              <div class="mini-console-head">
+                <div class="mini-brand">
+                  <img src={logo} alt="" width="16" height="16" class="mini-logo" />
+                  <span>XXTCloudControl</span>
+                  <span class="mini-ver">{releaseVersion}</span>
+                </div>
+                <div class="mini-dots"><span></span><span></span><span></span></div>
+              </div>
+              <div class="mini-toolbar">
+                <span class="mini-pill"></span>
+                <span class="mini-pill"></span>
+                <span class="mini-pill"></span>
+                <span class="mini-pill mini-pill-primary"></span>
+              </div>
+              <div class="mini-body">
+                <div class="mini-sidebar">
+                  <div class="mini-grp is-on"></div>
+                  <div class="mini-grp"></div>
+                  <div class="mini-grp"></div>
+                </div>
+                <div class="mini-table">
+                  {miniDevices.map((device) => (
+                    <div class:list={['mini-tr', { 'is-sel': device.selected }]}>
+                      <span class:list={['mini-dot', { 'is-green': device.running }]}></span>
+                      <span>{device.name}</span>
+                      <span class="mini-ip">{device.ip}</span>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+    </section>
+
+    <!-- Docker 容器部署（Qoder CLI 同款清爽命令卡） -->
+    <section class="dl-section" id="docker">
+      <h2 class="dl-section-label">{text.dlSectionDocker}</h2>
+      <div class="dl-docker-card" data-docker-card>
+        <div class="dl-docker-top">
+          <p class="dl-docker-desc">{text.dlDockerDesc}</p>
+          <div class="segmented-tabs" role="tablist">
+            <button type="button" role="tab" aria-selected="true" class="segmented-tab is-active" data-docker-tab="compose">
+              {text.dlDockerComposeTab}
+            </button>
+            <button type="button" role="tab" aria-selected="false" class="segmented-tab" data-docker-tab="ghcr">
+              {text.dlDockerGhcrTab}
+            </button>
+            <button type="button" role="tab" aria-selected="false" class="segmented-tab" data-docker-tab="hub">
+              {text.dlDockerHubTab}
+            </button>
+          </div>
+        </div>
+
+        <div class="docker-code-shell">
+          <pre class="docker-code" data-docker-panel="compose"><code>{dockerSnippets.compose}</code></pre>
+          <pre class="docker-code" data-docker-panel="ghcr" hidden><code>{dockerSnippets.ghcr}</code></pre>
+          <pre class="docker-code" data-docker-panel="hub" hidden><code>{dockerSnippets.hub}</code></pre>
+          <button
+            type="button"
+            class="docker-copy-btn"
+            data-docker-copy
+            data-default={text.copyBtn}
+            data-success={text.copiedBtn}
+            data-manual={text.copyManuallyPrompt}
+          >
+            {text.copyBtn}
+          </button>
+        </div>
+      </div>
+    </section>
+
+    <!-- 极简启动说明 + 底部纯文本辅助链接 -->
+    <section class="dl-section">
+      <h2 class="dl-section-label">{text.dlSectionQuickStart}</h2>
+      <div class="dl-quick-grid">
+        {text.quickDeployItems.map((item) => (
+          <div class="dl-quick-item">
+            <h3 class="dl-quick-title">{item.platform}</h3>
+            <p class="dl-quick-text">{item.summary}</p>
+          </div>
+        ))}
+      </div>
+
+      <div class="dl-subtle-links">
+        <span>{text.dlGithubMirrorNote}</span>
+        <a href={latest.releaseUrl} target="_blank" rel="noopener noreferrer">{text.dlReleaseNotes} ↗</a>
+        <span aria-hidden="true">·</span>
+        <a href={latest.historyUrl} target="_blank" rel="noopener noreferrer">{text.dlHistoryLink} ↗</a>
+        {latest.checksumsUrl && (
+          <>
+            <span aria-hidden="true">·</span>
+            <a href={latest.checksumsUrl} target="_blank" rel="noopener noreferrer">{text.dlChecksumsLink} ↗</a>
+          </>
+        )}
+      </div>
+    </section>
+  </div>
+
+  <script>
+    (() => {
+      const osGroups = Array.from(document.querySelectorAll<HTMLElement>('[data-os-group]'));
+
+      const setGroupOpen = (group: HTMLElement, open: boolean) => {
+        const toggle = group.querySelector<HTMLButtonElement>('[data-os-toggle]');
+        const menu = group.querySelector<HTMLElement>('[data-os-menu]');
+        if (!toggle || !menu) return;
+        menu.hidden = !open;
+        toggle.setAttribute('aria-expanded', open ? 'true' : 'false');
+        group.classList.toggle('is-open', open);
+      };
+
+      // 1. 高亮并自动展开当前操作系统分组
+      const ua = (navigator.userAgent || '').toLowerCase();
+      const plat = (
+        ((navigator as Navigator & { userAgentData?: { platform?: string } }).userAgentData?.platform) ||
+        navigator.platform ||
+        ''
+      ).toLowerCase();
+      let osKey = '';
+      if (plat.includes('mac') || ua.includes('mac os x') || ua.includes('macintosh')) osKey = 'macos';
+      else if (plat.includes('win') || ua.includes('windows')) osKey = 'windows';
+      else if (plat.includes('linux') || ua.includes('linux')) osKey = 'linux';
+
+      const matchedGroup = osKey
+        ? osGroups.find((group) => group.dataset.osGroup === osKey)
+        : osGroups[0];
+
+      if (osKey && matchedGroup) {
+        const row = matchedGroup.querySelector<HTMLElement>('[data-os-row]');
+        const badge = matchedGroup.querySelector<HTMLElement>('[data-os-badge]');
+        row?.classList.add('is-primary');
+        if (badge) badge.hidden = false;
+      }
+      if (matchedGroup) {
+        setGroupOpen(matchedGroup, true);
+      }
+
+      // 2. 点击平台行展开/收起架构列表
+      for (const group of osGroups) {
+        const toggle = group.querySelector<HTMLButtonElement>('[data-os-toggle]');
+        const menu = group.querySelector<HTMLElement>('[data-os-menu]');
+        toggle?.addEventListener('click', () => {
+          if (!menu) return;
+          const opening = menu.hidden;
+          for (const other of osGroups) {
+            if (other !== group) setGroupOpen(other, false);
+          }
+          setGroupOpen(group, opening);
+        });
+      }
+
+      // 3. SHA256 一键复制
+      for (const button of document.querySelectorAll<HTMLButtonElement>('[data-copy]')) {
+        button.addEventListener('click', async () => {
+          const value = button.dataset.copy || '';
+          if (!value) return;
+          const def = button.dataset.default || 'SHA256';
+          const done = button.dataset.done || 'Copied';
+          const manual = button.dataset.manual || 'Copy manually:';
+          try {
+            await navigator.clipboard.writeText(value);
+            button.textContent = done;
+            button.classList.add('is-copied');
+            window.setTimeout(() => {
+              button.textContent = def;
+              button.classList.remove('is-copied');
+            }, 1400);
+          } catch {
+            window.prompt(manual, value);
+          }
+        });
+      }
+
+      // 4. Docker 命令切换与一键复制
+      const dockerCard = document.querySelector<HTMLElement>('[data-docker-card]');
+      if (dockerCard) {
+        const tabs = Array.from(dockerCard.querySelectorAll<HTMLButtonElement>('[data-docker-tab]'));
+        const panels = Array.from(dockerCard.querySelectorAll<HTMLElement>('[data-docker-panel]'));
+        let activeTab = 'compose';
+
+        for (const tab of tabs) {
+          tab.addEventListener('click', () => {
+            const target = tab.dataset.dockerTab;
+            if (!target) return;
+            activeTab = target;
+            for (const item of tabs) {
+              const active = item.dataset.dockerTab === target;
+              item.classList.toggle('is-active', active);
+              item.setAttribute('aria-selected', active ? 'true' : 'false');
+            }
+            for (const panel of panels) {
+              panel.hidden = panel.dataset.dockerPanel !== target;
+            }
+          });
+        }
+
+        const copyBtn = dockerCard.querySelector<HTMLButtonElement>('[data-docker-copy]');
+        copyBtn?.addEventListener('click', async () => {
+          const activePanel = panels.find((panel) => panel.dataset.dockerPanel === activeTab);
+          const value = activePanel?.textContent?.trim() || '';
+          if (!value) return;
+          const def = copyBtn.dataset.default || 'Copy';
+          const ok = copyBtn.dataset.success || 'Copied';
+          const promptText = copyBtn.dataset.manual || 'Copy manually:';
+          try {
+            await navigator.clipboard.writeText(value);
+            copyBtn.textContent = ok;
+            copyBtn.classList.add('is-copied');
+            window.setTimeout(() => {
+              copyBtn.textContent = def;
+              copyBtn.classList.remove('is-copied');
+            }, 1400);
+          } catch {
+            window.prompt(promptText, value);
+          }
+        });
+      }
+    })();
+  </script>
+</SiteLayout>

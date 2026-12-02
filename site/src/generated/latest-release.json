@@ -1,54 +1,54 @@
 {
-  "version": "v202602251001",
-  "publishedAt": "2026-02-25T10:05:42Z",
-  "releaseUrl": "https://github.com/havonz/XXTCloudControl/releases/tag/v202602251001",
+  "version": "v202611290320",
+  "publishedAt": "2026-11-29T03:24:05Z",
+  "releaseUrl": "https://github.com/havonz/XXTCloudControl/releases/tag/v202611290320",
   "historyUrl": "https://github.com/havonz/XXTCloudControl/releases",
-  "checksumsUrl": "https://github.com/havonz/XXTCloudControl/releases/download/v202602251001/checksums.txt",
+  "checksumsUrl": "https://xxtccc-packages.xxtouch.app/releases/download/v202611290320/checksums.txt",
   "assets": [
     {
       "platform": "macOS (Apple Silicon)",
-      "name": "XXTCloudControl-v202602251001-darwin-arm64.zip",
-      "downloadUrl": "https://github.com/havonz/XXTCloudControl/releases/latest/download/XXTCloudControl-v202602251001-darwin-arm64.zip",
-      "sizeBytes": 7270099,
-      "sha256": "5d0b02ce92ad35777f0d5aa1c5244f30b75e228057bf964d7988b0e24e7671ab"
+      "name": "XXTCloudControl-v202611290320-darwin-arm64.zip",
+      "downloadUrl": "https://xxtccc-packages.xxtouch.app/releases/download/v202611290320/XXTCloudControl-v202611290320-darwin-arm64.zip",
+      "sizeBytes": 10303521,
+      "sha256": "378fab852892afb28adce7ef7d90d949768591de5334b62fca5d5034aaba11b1"
     },
     {
       "platform": "macOS (Intel)",
-      "name": "XXTCloudControl-v202602251001-darwin-amd64.zip",
-      "downloadUrl": "https://github.com/havonz/XXTCloudControl/releases/latest/download/XXTCloudControl-v202602251001-darwin-amd64.zip",
-      "sizeBytes": 7561974,
-      "sha256": "54f70f2d4b563c19b3b473f066cc074b2f4e8c41d3a909d1dfcd6d0188b006c2"
+      "name": "XXTCloudControl-v202611290320-darwin-amd64.zip",
+      "downloadUrl": "https://xxtccc-packages.xxtouch.app/releases/download/v202611290320/XXTCloudControl-v202611290320-darwin-amd64.zip",
+      "sizeBytes": 10895771,
+      "sha256": "7331390866133d993c4d0a8f2d772a60e61324157dc4cfbd1efe5d55dff6e190"
     },
     {
       "platform": "Windows x64",
-      "name": "XXTCloudControl-v202602251001-windows-amd64.zip",
-      "downloadUrl": "https://github.com/havonz/XXTCloudControl/releases/latest/download/XXTCloudControl-v202602251001-windows-amd64.zip",
-      "sizeBytes": 7898159,
-      "sha256": "5be0e45676af6b98695e3636180ea2ab177dd7e9dc5d1b2623a5bc0ebcb24c44"
+      "name": "XXTCloudControl-v202611290320-windows-amd64.zip",
+      "downloadUrl": "https://xxtccc-packages.xxtouch.app/releases/download/v202611290320/XXTCloudControl-v202611290320-windows-amd64.zip",
+      "sizeBytes": 10811186,
+      "sha256": "32d16be06263d5788885a7e499e4b377c39514c79663a70702e6f3daeed084c1"
     },
     {
       "platform": "Windows ARM64",
-      "name": "XXTCloudControl-v202602251001-windows-arm64.zip",
-      "downloadUrl": "https://github.com/havonz/XXTCloudControl/releases/latest/download/XXTCloudControl-v202602251001-windows-arm64.zip",
-      "sizeBytes": 7365297,
-      "sha256": "56b50180629a63059fff498e22087a55bc789447b6d467f68deb671e51912904"
+      "name": "XXTCloudControl-v202611290320-windows-arm64.zip",
+      "downloadUrl": "https://xxtccc-packages.xxtouch.app/releases/download/v202611290320/XXTCloudControl-v202611290320-windows-arm64.zip",
+      "sizeBytes": 9951099,
+      "sha256": "024dce7290e0041d70e9ba8234564406f233d3b7cd977f6854e675914170c0ea"
     },
     {
       "platform": "Linux AMD64",
-      "name": "XXTCloudControl-v202602251001-linux-amd64.zip",
-      "downloadUrl": "https://github.com/havonz/XXTCloudControl/releases/latest/download/XXTCloudControl-v202602251001-linux-amd64.zip",
-      "sizeBytes": 7697757,
-      "sha256": "4b290026bde61f6c1c6ea0ca70291bda23fd9db79ab0e1429c72df085f0761d9"
+      "name": "XXTCloudControl-v202611290320-linux-amd64.zip",
+      "downloadUrl": "https://xxtccc-packages.xxtouch.app/releases/download/v202611290320/XXTCloudControl-v202611290320-linux-amd64.zip",
+      "sizeBytes": 10602655,
+      "sha256": "5b5294acd9476e4801acc65548c18488fbcf61a90e2e9ce50c24c607d8e6fe07"
     },
     {
       "platform": "Linux ARM64",
-      "name": "XXTCloudControl-v202602251001-linux-arm64.zip",
-      "downloadUrl": "https://github.com/havonz/XXTCloudControl/releases/latest/download/XXTCloudControl-v202602251001-linux-arm64.zip",
-      "sizeBytes": 7211738,
-      "sha256": "59e5afbdba1599afe2abe2dc9f0cda0eb4fbeb931f5d44f30915fa71a641f843"
+      "name": "XXTCloudControl-v202611290320-linux-arm64.zip",
+      "downloadUrl": "https://xxtccc-packages.xxtouch.app/releases/download/v202611290320/XXTCloudControl-v202611290320-linux-arm64.zip",
+      "sizeBytes": 9814530,
+      "sha256": "e8a908cf77346e9e2048ec8a33f54393c8167993cf026a03d1debcb5bb997492"
     }
   ],
   "channel": "stable",
-  "buildTime": "202602251001",
-  "commit": "63e1104"
+  "buildTime": "202611290320",
+  "commit": "8d2ddc0"
 }

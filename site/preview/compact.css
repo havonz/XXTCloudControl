@@ -1,0 +1,43 @@
+@media (max-width: 500px) {
+  #root header {
+    padding-inline: 10px;
+    gap: 4px;
+  }
+
+  #root header > div {
+    min-width: 0;
+    gap: 4px;
+  }
+
+  #root header > div:last-child {
+    flex-shrink: 0;
+  }
+
+  #root header h1,
+  #root header [class*='versionUpdateEntry'] > button {
+    max-width: 100%;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  #root header [class*='versionUpdateEntry'] {
+    min-width: 0;
+    flex-shrink: 1;
+  }
+}
+
+@media (max-width: 768px) {
+  /* The compact configuration button shares its cell with the script picker. */
+  #root main [class*='scriptActionGroup'] {
+    gap: 4px;
+  }
+  #root main [class*='scriptActionGroup'] > button {
+    width: 28px !important;
+    flex: 0 0 28px !important;
+  }
+  #root main [class*='scriptSelectWrapper'] .cbx-select {
+    width: 100%;
+    min-width: 0;
+    padding-inline: 5px;
+  }
+}

@@ -1,0 +1,26 @@
+---
+import { siteLocaleOrder } from '../../i18n';
+import { showcaseCopy } from '../../showcaseCopy';
+import latest from '../../generated/latest-release.json';
+import '../../../preview/compact.css';
+export function getStaticPaths() {
+  return siteLocaleOrder.map(locale => ({params: {locale}, props: {locale}}));
+}
+const { locale } = Astro.props;
+const base = (import.meta.env.BASE_URL || '/').replace(/\/?$/, '/');
+---
+<!doctype html>
+<html lang={locale} data-logo={base + 'console-ui/logo.svg'}>
+  <head>
+    <meta charset="utf-8" />
+    <meta id="app-viewport" name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <meta name="robots" content="noindex" />
+    <meta http-equiv="Content-Security-Policy" content={"default-src 'none'; script-src 'self'" + (import.meta.env.DEV ? " 'unsafe-inline'" : '') + "; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src blob:; font-src 'self' data:; connect-src blob: data:; form-action 'none'; base-uri 'none'"} />
+    <title>XXTCloudControl · {showcaseCopy[locale].previewTitle}</title>
+  </head>
+  <body>
+    <div id="root"></div>
+    <script id="preview-data" type="application/json" set:html={JSON.stringify({locale, version: latest.version, copy: showcaseCopy[locale]}).replaceAll('<','\\u003c')}></script>
+    <script is:inline type="module" src={base + 'console-ui/console.js'}></script>
+  </body>
+</html>

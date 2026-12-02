@@ -1,0 +1,274 @@
+---
+import BaseLayout from './BaseLayout.astro';
+import latest from '../generated/latest-release.json';
+import logo from '../../../assets/XXTCloudControl.svg?url';
+import {
+  docsURLForLocale,
+  releaseCopy,
+  siteLocaleMeta,
+  siteLocaleOrder,
+  sitePathForLocale,
+  type SiteLocale
+} from '../i18n';
+
+interface Props {
+  locale: SiteLocale;
+  page: 'home' | 'download';
+  detectLocale?: boolean;
+}
+
+const { locale, page, detectLocale = false } = Astro.props;
+const text = releaseCopy[locale];
+const base = (import.meta.env.BASE_URL || '/').replace(/\/?$/, '/');
+const withBase = (segment: string) => base + segment;
+const alternates = siteLocaleOrder.map((lang) => ({
+  lang,
+  href: withBase(sitePathForLocale(lang, page))
+}));
+const languagePreferenceKey = 'xxtouch.release.locale.v1';
+const localePaths = Object.fromEntries(alternates.map(({ lang, href }) => [lang, href]));
+const homeHref = withBase(sitePathForLocale(locale));
+const downloadHref = withBase(sitePathForLocale(locale, 'download'));
+const docsHref = docsURLForLocale(locale);
+const issuesUrl = 'https://github.com/havonz/XXTCloudControl/issues';
+---
+
+<BaseLayout
+  title={page === 'home' ? text.homeTitle : text.downloadPageTitle}
+  description={page === 'home' ? text.homeDescription : text.downloadPageDescription}
+  lang={locale}
+  alternates={alternates}
+>
+  {detectLocale && (
+    <script is:inline data-language-redirect define:vars={{ languagePreferenceKey, localePaths }}>
+      (() => {
+        const supportedLocales = Object.keys(localePaths);
+        const supportedLocaleSet = new Set(supportedLocales);
+        let selectedLocale;
+
+        try {
+          const storedLocale = window.localStorage.getItem(languagePreferenceKey);
+          if (storedLocale && supportedLocaleSet.has(storedLocale)) {
+            selectedLocale = storedLocale;
+          } else if (storedLocale) {
+            window.localStorage.removeItem(languagePreferenceKey);
+          }
+        } catch {
+          // 存储不可用时仍应继续按浏览器语言选择。
+        }
+
+        const matchBrowserLocale = (language) => {
+          const normalized = typeof language === 'string'
+            ? language.trim().replace(/_/g, '-').toLowerCase()
+            : '';
+          if (!normalized) {
+            return undefined;
+          }
+
+          const parts = normalized.split('-');
+          const primaryLanguage = parts[0];
+          if (primaryLanguage === 'zh') {
+            if (parts.includes('hans')) {
+              return supportedLocaleSet.has('zh-CN') ? 'zh-CN' : undefined;
+            }
+            if (parts.includes('hant') || parts.some((part) => ['tw', 'hk', 'mo'].includes(part))) {
+              return supportedLocaleSet.has('zh-TW') ? 'zh-TW' : undefined;
+            }
+            return supportedLocaleSet.has('zh-CN') ? 'zh-CN' : undefined;
+          }
+
+          const exactLocale = supportedLocales.find((candidate) => candidate.toLowerCase() === normalized);
+          return exactLocale || supportedLocales.find(
+            (candidate) => candidate.toLowerCase().split('-')[0] === primaryLanguage
+          );
+        };
+
+        if (!selectedLocale) {
+          const browserLanguages = [];
+          try {
+            for (const language of navigator.languages || []) {
+              if (typeof language === 'string' && !browserLanguages.includes(language)) {
+                browserLanguages.push(language);
+              }
+            }
+            if (typeof navigator.language === 'string' && !browserLanguages.includes(navigator.language)) {
+              browserLanguages.push(navigator.language);
+            }
+          } catch {
+            // 浏览器未提供语言信息时使用英语兜底。
+          }
+
+          for (const language of browserLanguages) {
+            selectedLocale = matchBrowserLocale(language);
+            if (selectedLocale) {
+              break;
+            }
+          }
+        }
+
+        selectedLocale ||= supportedLocaleSet.has('en-US') ? 'en-US' : supportedLocales[0];
+        const targetPath = localePaths[selectedLocale];
+        if (!targetPath) {
+          return;
+        }
+
+        const targetURL = new URL(targetPath, window.location.origin);
+        targetURL.search = window.location.search;
+        targetURL.hash = window.location.hash;
+        const normalizePathname = (pathname) => pathname.endsWith('/') ? pathname : `${pathname}/`;
+        if (normalizePathname(targetURL.pathname) !== normalizePathname(window.location.pathname)) {
+          window.location.replace(`${targetURL.pathname}${targetURL.search}${targetURL.hash}`);
+        }
+      })();
+    </script>
+  )}
+
+  <header class="site-header">
+    <div class="site-header-inner">
+      <a href={homeHref} class="site-brand">
+        <img src={logo} alt="" width="26" height="26" class="site-brand-logo" />
+        <span class="site-brand-name">XXTCloudControl</span>
+      </a>
+
+      <nav class="site-nav" aria-label="Primary">
+        <a href={`${homeHref}#preview`} class={`site-nav-link ${page === 'home' ? 'is-current' : ''}`}>
+          {text.navOverview}
+        </a>
+        <a href={`${homeHref}#features`} class="site-nav-link">
+          {text.navFeatures}
+        </a>
+        <a href={docsHref} target="_blank" rel="noopener noreferrer" class="site-nav-link">
+          <span>{text.navDocs}</span>
+          <span class="site-nav-ext" aria-hidden="true">↗</span>
+        </a>
+        <a href={latest.releaseUrl} target="_blank" rel="noopener noreferrer" class="site-nav-link">
+          <span>{text.navChangelog}</span>
+          <span class="site-nav-ext" aria-hidden="true">↗</span>
+        </a>
+      </nav>
+
+      <div class="site-header-controls">
+        <button
+          type="button"
+          class="header-icon-btn"
+          aria-label={text.themeToggleLabel}
+          title={text.themeToggleLabel}
+          data-theme-toggle
+        >
+          <svg viewBox="0 0 24 24" class="header-svg theme-icon-sun" aria-hidden="true">
+            <path d="M12 12m-4 0a4 4 0 1 0 8 0a4 4 0 1 0 -8 0" />
+            <path d="M3 12h1m8 -9v1m8 8h1m-9 8v1m-6.4 -15.4l.7 .7m12.1 -.7l-.7 .7m0 11.4l.7 .7m-12.1 -.7l-.7 .7" />
+          </svg>
+          <svg viewBox="0 0 24 24" class="header-svg theme-icon-moon" aria-hidden="true">
+            <path d="M12 3c.132 0 .263 0 .393 0a7.5 7.5 0 0 0 7.92 12.446a9 9 0 1 1 -8.313 -12.454z" />
+          </svg>
+        </button>
+
+        <nav
+          class="language-menu"
+          aria-label={text.languageNavLabel}
+          data-language-preference-key={languagePreferenceKey}
+        >
+          <details data-language-details>
+            <summary class="language-menu-trigger">
+              <svg class="language-menu-icon" viewBox="0 0 24 24" aria-hidden="true">
+                <circle cx="12" cy="12" r="9"></circle>
+                <path d="M3.6 9h16.8M3.6 15h16.8M12 3c2.2 2.4 3.3 5.4 3.3 9S14.2 18.6 12 21M12 3C9.8 5.4 8.7 8.4 8.7 12s1.1 6.6 3.3 9"></path>
+              </svg>
+              <span class="sr-only">{text.languageNavLabel}: </span>
+              <span class="language-menu-current">{siteLocaleMeta[locale].nativeLabel}</span>
+              <svg class="language-menu-chevron" viewBox="0 0 16 16" aria-hidden="true">
+                <path d="m4 6 4 4 4-4"></path>
+              </svg>
+            </summary>
+            <div class="language-menu-panel">
+              <ul class="language-menu-grid">
+                {siteLocaleOrder.map((alternateLocale) => (
+                  <li>
+                    <a
+                      href={withBase(sitePathForLocale(alternateLocale, page))}
+                      class={alternateLocale === locale ? 'language-menu-active' : ''}
+                      lang={alternateLocale}
+                      hreflang={alternateLocale}
+                      aria-current={alternateLocale === locale ? 'page' : undefined}
+                      data-language-locale={alternateLocale}
+                    >
+                      {siteLocaleMeta[alternateLocale].nativeLabel}
+                    </a>
+                  </li>
+                ))}
+              </ul>
+            </div>
+          </details>
+        </nav>
+
+        <a
+          href={downloadHref}
+          class={`header-download-pill ${page === 'download' ? 'is-active' : ''}`}
+          aria-current={page === 'download' ? 'page' : undefined}
+        >
+          {text.navDownloadBtn}
+        </a>
+      </div>
+    </div>
+  </header>
+
+  <main class={page === 'home' ? 'home-main' : 'dl-page-main'}>
+    <slot />
+  </main>
+
+  <footer class="site-footer">
+    <div class="site-footer-inner">
+      <div class="site-footer-brand">
+        <img src={logo} alt="" width="20" height="20" class="site-footer-logo" />
+        <span class="site-footer-name">XXTCloudControl</span>
+        <span class="site-footer-sep" aria-hidden="true">·</span>
+        <span>{text.footerTagline}</span>
+      </div>
+      <div class="site-footer-links">
+        <a href={downloadHref}>{text.footerDownload}</a>
+        <a href={docsHref} target="_blank" rel="noopener noreferrer">{text.footerDocs}</a>
+        <a href={latest.historyUrl} target="_blank" rel="noopener noreferrer">{text.footerReleases}</a>
+        <a href={issuesUrl} target="_blank" rel="noopener noreferrer">{text.footerIssues}</a>
+      </div>
+    </div>
+  </footer>
+
+  <script>
+    import { setSiteTheme } from '../scripts/theme';
+
+    const languageMenu = document.querySelector('[data-language-preference-key]');
+    const languageDetails = document.querySelector('[data-language-details]');
+    const languagePreferenceKey = languageMenu?.getAttribute('data-language-preference-key');
+    if (languageMenu && languagePreferenceKey) {
+      for (const link of languageMenu.querySelectorAll('[data-language-locale]')) {
+        link.addEventListener('click', () => {
+          const selectedLocale = link.getAttribute('data-language-locale');
+          if (!selectedLocale) return;
+          try {
+            window.localStorage.setItem(languagePreferenceKey, selectedLocale);
+          } catch {
+            // 即使无法保存偏好，普通链接仍能正常切换语言。
+          }
+        });
+      }
+    }
+
+    document.addEventListener('click', (event) => {
+      if (
+        languageDetails?.hasAttribute('open') &&
+        event.target instanceof Node &&
+        !languageDetails.contains(event.target)
+      ) {
+        languageDetails.removeAttribute('open');
+      }
+    });
+
+    for (const toggle of document.querySelectorAll('[data-theme-toggle]')) {
+      toggle.addEventListener('click', (event) => {
+        event.stopPropagation();
+        setSiteTheme(document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark');
+      });
+    }
+  </script>
+</BaseLayout>

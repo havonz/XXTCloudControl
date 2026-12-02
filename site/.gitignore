@@ -3,3 +3,4 @@ node_modules
 dist
 .DS_Store
 public/screenshot-002.png
+public/console-ui/

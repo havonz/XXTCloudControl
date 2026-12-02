@@ -3,6 +3,7 @@
 ## 项目结构与模块组织
 - `server/` 是 Go 服务端，入口在 `server/main.go`，运行时会在启动目录生成 `xxtcloudserver.json`，默认数据目录为 `./data`。
 - `frontend/` 为 SolidJS 管理面板，源码在 `frontend/src/`，构建产物在 `frontend/dist/`，样式以 `*.module.css` 管理。
+- `site/` 是 Astro 发布站，`site/preview/` 为首页真实控制台提供浏览器内的示例设备和文件。Pages 按发布清单的提交构建控制台，旧清单使用发布标签。
 - `device-client/` 提供 Lua WebSocket 客户端库。
 - `assets/` 存放图标源文件，`generate-icons.sh` 生成前端 favicon 与图标资源。
 - `XXT 云控设置.lua` 是设备侧配置脚本（配置已集成至管理面板扫码下载）。
@@ -14,6 +15,7 @@
 - `cd server && go run .` 启动后端（首次启动会生成配置并输出随机密码）。
 - `cd frontend && npm install && npm run dev` 启动前端开发服务器（默认端口 `3000`）。
 - `cd frontend && npm run build` 构建前端；`npm run serve` 预览构建产物（默认端口 `4173`）。
+- 发布站开发先在 `frontend/` 和 `site/` 各执行一次 `npm ci`。在 `site/` 执行 `npm run dev` 使用工作区前端，控制台源码变动后执行 `npm run build:console` 并刷新。执行 `npm run build` 构建并检查 11 种语言的首页、下载页和预览，`npm run preview` 查看产物。
 - `bash build.sh` 生成多平台二进制与 zip 包，输出到 `build/`。
 - `bash generate-icons.sh` 生成前端 favicon 与图标资源（依赖 `rsvg-convert`，可选 `iconutil`）。
 - `cd server && go test ./...` 运行后端测试；涉及共享状态或并发传输时运行 `go test -race ./...`。
