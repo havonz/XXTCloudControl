@@ -59,6 +59,13 @@ if command -v rsvg-convert >/dev/null 2>&1; then
     cp "$SVG_FILE" "$FRONTEND_PUBLIC/logo.svg"
     
     echo "✅ Favicons copied to $FRONTEND_PUBLIC"
+
+    # Sync site favicons when release site directory is present
+    if [ -d "site/public" ]; then
+        cp "$OUTPUT_DIR/favicon-16.png" "site/public/favicon-16.png"
+        cp "$OUTPUT_DIR/favicon-32.png" "site/public/favicon-32.png"
+        echo "✅ Site favicons synced to site/public"
+    fi
 else
     echo "⚠️  rsvg-convert not found. Install with: brew install librsvg"
     echo "   Alternatively, you can manually convert the SVG to PNG files"
