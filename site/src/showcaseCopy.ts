@@ -1,11 +1,21 @@
 import type { SiteLocale } from './i18n';
 
+const englishScriptForm = {
+  section: 'Runtime Parameters',
+  interval: 'Loop interval (s)',
+  autoRetry: 'Auto retry on failure',
+  mode: 'Execution mode',
+  fast: 'Fast',
+  safe: 'Safe',
+  enabled: 'Enable',
+};
+
 export interface ShowcaseCopy {
   previewTitle: string;
   retry: string;
   theme: string;
   sample: string;
-  logLabel: string;
+  scriptForm: typeof englishScriptForm;
   ready: string;
   requiresServer: string;
   groupNames: [string, string, string];
@@ -28,7 +38,10 @@ export const showcaseCopy = {
     retry: '重试预览',
     theme: '切换明暗主题',
     sample: '设备巡检',
-    logLabel: '每轮记录',
+    scriptForm: {
+      section: '运行参数', interval: '循环间隔（秒）', autoRetry: '失败自动重试',
+      mode: '执行模式', fast: '极速模式', safe: '稳定模式', enabled: '开启',
+    },
     ready: '就绪',
     requiresServer: '此操作需要自己的云控服务。',
   },
@@ -43,7 +56,10 @@ export const showcaseCopy = {
     retry: '重試預覽',
     theme: '切換明暗主題',
     sample: '裝置巡檢',
-    logLabel: '每輪記錄',
+    scriptForm: {
+      section: '執行參數', interval: '迴圈間隔（秒）', autoRetry: '失敗自動重試',
+      mode: '執行模式', fast: '極速模式', safe: '穩定模式', enabled: '開啟',
+    },
     ready: '就緒',
     requiresServer: '此操作需要自己的雲控服務。',
   },
@@ -63,7 +79,7 @@ export const showcaseCopy = {
     retry: 'Retry preview',
     theme: 'Switch theme',
     sample: 'Device check',
-    logLabel: 'Log message',
+    scriptForm: englishScriptForm,
     ready: 'Ready',
     requiresServer: 'This action requires your own cloud server.',
   },
@@ -83,7 +99,7 @@ export const showcaseCopy = {
     retry: '再試行',
     theme: 'テーマを切り替え',
     sample: '端末チェック',
-    logLabel: 'ログメッセージ',
+    scriptForm: { ...englishScriptForm, enabled: '有効' },
     ready: '準備完了',
     requiresServer: 'この操作にはご自身のサーバーが必要です。',
   },
@@ -103,7 +119,7 @@ export const showcaseCopy = {
     retry: '미리보기 다시 시도',
     theme: '테마 전환',
     sample: '기기 점검',
-    logLabel: '로그 메시지',
+    scriptForm: { ...englishScriptForm, enabled: '활성화' },
     ready: '준비됨',
     requiresServer: '이 작업에는 자체 서버가 필요합니다.',
   },
@@ -123,7 +139,7 @@ export const showcaseCopy = {
     retry: 'Thử tải lại',
     theme: 'Đổi giao diện',
     sample: 'Kiểm tra thiết bị',
-    logLabel: 'Nội dung nhật ký',
+    scriptForm: { ...englishScriptForm, enabled: 'Bật' },
     ready: 'Sẵn sàng',
     requiresServer: 'Thao tác này cần máy chủ riêng của bạn.',
   },
@@ -143,7 +159,7 @@ export const showcaseCopy = {
     retry: 'Reintentar',
     theme: 'Cambiar tema',
     sample: 'Revisión de dispositivos',
-    logLabel: 'Mensaje de registro',
+    scriptForm: { ...englishScriptForm, enabled: 'Activado' },
     ready: 'Listo',
     requiresServer: 'Esta acción requiere un servidor propio.',
   },
@@ -163,7 +179,7 @@ export const showcaseCopy = {
     retry: 'Tentar novamente',
     theme: 'Alternar tema',
     sample: 'Verificação de dispositivos',
-    logLabel: 'Mensagem de registro',
+    scriptForm: { ...englishScriptForm, enabled: 'Ativar' },
     ready: 'Pronto',
     requiresServer: 'Esta ação requer um servidor próprio.',
   },
@@ -183,7 +199,7 @@ export const showcaseCopy = {
     retry: 'Повторить',
     theme: 'Сменить тему',
     sample: 'Проверка устройств',
-    logLabel: 'Сообщение журнала',
+    scriptForm: { ...englishScriptForm, enabled: 'Включить' },
     ready: 'Готово',
     requiresServer: 'Для этой операции нужен собственный сервер.',
   },
@@ -203,7 +219,7 @@ export const showcaseCopy = {
     retry: 'Réessayer',
     theme: 'Changer de thème',
     sample: 'Contrôle des appareils',
-    logLabel: 'Message du journal',
+    scriptForm: { ...englishScriptForm, enabled: 'Activé' },
     ready: 'Prêt',
     requiresServer: 'Cette action nécessite votre propre serveur.',
   },
@@ -223,7 +239,7 @@ export const showcaseCopy = {
     retry: 'Erneut versuchen',
     theme: 'Darstellung wechseln',
     sample: 'Geräteprüfung',
-    logLabel: 'Protokollmeldung',
+    scriptForm: { ...englishScriptForm, enabled: 'Ein' },
     ready: 'Bereit',
     requiresServer: 'Diese Aktion erfordert einen eigenen Server.',
   },

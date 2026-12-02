@@ -50,6 +50,37 @@ export class DemoFiles {
       .sort((a, b) => a.type.localeCompare(b.type) || a.name.localeCompare(b.name));
   }
 
+  selectableScripts() {
+    const scripts = [];
+    const prefix = 'scripts/';
+    for (const [source, { blob }] of this.entries) {
+      if (!source.startsWith(prefix)) continue;
+      const name = source.slice(prefix.length);
+      if (name.startsWith('.') || name.includes('/')) continue;
+      const directory = blob === null;
+      let path = name;
+      let target = pathKey('lua/scripts', name);
+      let configFile: string | undefined;
+      if (directory) {
+        if (name.toLowerCase().endsWith('.xpp')) {
+          configFile = pathKey(source, 'main.json');
+        } else {
+          const entryDir = pathKey(source, 'lua/scripts');
+          const main = ['main.lua', 'main.xxt'].find(file => this.entries.get(pathKey(entryDir, file))?.blob);
+          if (!main) continue;
+          // 平铺目录按相对路径分发，云端展示目录名，设备选中其中的主脚本。
+          path = main;
+          target = '';
+          configFile = pathKey(entryDir, 'main.json');
+        }
+      } else if (!/\.(?:lua|xxt)$/i.test(name)) {
+        continue;
+      }
+      scripts.push({ name, path, source, target, directory, configFile });
+    }
+    return scripts;
+  }
+
   remove(path: string) {
     const key = pathKey(path);
     if (!key || !this.entries.has(key)) throw Error('ENOENT');

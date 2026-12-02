@@ -53,35 +53,32 @@ export class DemoSession {
     private emit: (message: Fields) => void,
   ) {
     const { copy } = data;
-    const [mainName, patrolName, collectorName] = copy.scriptNames;
-    const mainScript = mainName + '.xpp';
+    const form = copy.scriptForm;
+    const scriptSource = new Blob(['sys.toast("XXTouch")\n']);
+    const [mainScript, patrolName, collectorName] = copy.scriptNames;
     const patrolScript = patrolName + '.xpp';
     const collectorScript = collectorName + '.lua';
     this.settings.selectedScript = mainScript;
-    for (const name of [mainName, patrolName]) {
-      const root = 'scripts/' + name + '.xpp';
-      this.server.write(root + '/main.lua', new Blob(['sys.log(' + JSON.stringify(name) + ')\n']));
-      this.server.write(
-        root + '/main.json',
-        new Blob([
-          JSON.stringify(
-            {
-              ScriptInfo: { Name: name, Version: '1.0' },
-              UI: [{ type: 'Edit', caption: copy.logLabel, text: copy.sample, nonEmpty: true }],
-              Config: { [copy.logLabel]: copy.sample },
-            },
-            null,
-            2,
-          ),
-        ]),
-      );
+    for (const [name, root] of [
+      [mainScript, pathKey('scripts', mainScript, 'lua/scripts')],
+      [patrolName, pathKey('scripts', patrolScript)],
+    ]) {
+      this.server.write(root + '/main.lua', scriptSource);
+      const main = {
+        ScriptInfo: { Name: name, Version: '1.0', Developer: 'XXTouch' },
+        UI: [
+          { type: 'Label', caption: form.section },
+          { type: 'Edit', caption: form.interval, text: '5' },
+          { type: 'CheckBoxGroup', caption: form.autoRetry, item: [form.enabled], select: [1] },
+          { type: 'RadioGroup', caption: form.mode, item: [form.fast, form.safe], select: 2 },
+        ],
+        Config: {},
+      };
+      this.server.write(root + '/main.json', new Blob([JSON.stringify(main, null, 2)], { type: 'application/json' }));
     }
-    this.server.write(
-      'scripts/' + collectorScript,
-      new Blob(['sys.log(' + JSON.stringify(collectorName) + ')\n']),
-    );
+    this.server.write('scripts/' + collectorScript, scriptSource);
     this.server.write('files/notes.txt', new Blob([copy.sample + '\n']));
-    const scripts = this.server.list('scripts');
+    const scripts = this.server.selectableScripts();
     for (let number = 1; number <= 100; number++) {
       const serial = String(number).padStart(3, '0');
       const id = 'demo-' + serial;
@@ -108,7 +105,7 @@ export class DemoSession {
           log: status,
         },
         app: { version: xxtVersion, pkgtype },
-        script: { select: mainScript, running, paused: false },
+        script: { select: 'main.lua', running, paused: false },
         cloudControl: { features: { globalHardwareKeyboard: true } },
         files: new DemoFiles(),
         logs,
@@ -125,12 +122,7 @@ export class DemoSession {
         },
       };
       for (const script of scripts) {
-        this.copyScript(
-          'scripts/' + script.name,
-          device,
-          'lua/scripts/' + script.name,
-          script.type === 'dir',
-        );
+        this.copyScript(script.source, device, script.target, script.directory);
       }
       device.files.write('log/session.txt', new Blob(logs));
       device.files.write('res', null);
@@ -261,15 +253,17 @@ export class DemoSession {
       );
     if (path === 'scripts/selectable') {
       return json({
-        scripts: this.server
-          .list('scripts')
-          .filter((file) => /\.(?:lua|xxt|xpp)$/i.test(file.name))
-          .map(({ name }) => ({ name, path: name })),
+        scripts: this.server.selectableScripts().map(({ name, path }) => ({ name, path })),
       });
     }
     if (path === 'scripts/start-state') return json({ states: {} });
     if (path === 'scripts/config' || path === 'scripts/config-status') {
-      const file = pathKey('scripts', body.name || query.get('name') || '', 'main.json');
+      const name = body.name || query.get('name');
+      const file = this.server.selectableScripts().find(script => script.name === name)?.configFile;
+      if (!file) {
+        if (path === 'scripts/config-status') return json({ configurable: false });
+        return Response.json({ error: 'ENOENT' }, { status: 404 });
+      }
       let config: Fields = {};
       try {
         config = JSON.parse(await this.server.file(file).text());
@@ -284,30 +278,35 @@ export class DemoSession {
       return json(config);
     }
     if (path === 'scripts/send' || path === 'scripts/send-and-start') {
+      const start = path === 'scripts/send-and-start';
+      const deviceSelected = body.name === '__device_selected__' || (start && !body.name);
+      const script = deviceSelected ? undefined : this.server.selectableScripts().find(item => item.name === body.name);
+      if (!script && !deviceSelected) throw Error('ENOENT');
+      let globalConfig: Fields | undefined;
+      if (start && script?.configFile) {
+        try {
+          globalConfig = JSON.parse(await this.server.file(script.configFile).text()).Config;
+        } catch {}
+      }
       for (const id of body.devices) {
         const device = this.device(id);
-        const name = body.name === '__device_selected__' ? device.script.select : body.name;
-        const source = pathKey('scripts', name);
-        const entry = this.server.list('scripts').find((item) => item.name === name);
-        if (entry) this.copyScript(source, device, pathKey('lua/scripts', name), entry.type === 'dir');
-        else if (body.name !== '__device_selected__') throw Error('ENOENT');
-        device.script.select = name;
-        device.system.messageCode = path.endsWith('start')
-          ? 'device.script.started'
-          : 'device.script.uploaded';
-        if (path.endsWith('start')) {
+        const name = script?.name ?? device.script.select;
+        if (script) {
+          this.copyScript(script.source, device, script.target, script.directory);
+          device.script.select = script.path;
+        }
+        device.system.messageCode = start ? 'device.script.started' : 'device.script.uploaded';
+        if (start) {
           device.script.running = true;
           device.script.paused = false;
           const groupId = (body.selectedGroups || []).find((id: string) =>
             this.groups.some((g) => g.id === id && g.deviceIds.includes(device.udid)),
           );
-          let config = this.overrides.get(groupId + '/' + name);
-          if (!config && entry?.type === 'dir') {
-            try {
-              config = JSON.parse(await this.server.file(source + '/main.json').text()).Config;
-            } catch {}
-          }
-          this.log(device, name + '  ▸  ' + (config?.[this.data.copy.logLabel] || this.data.copy.ready));
+          const config = this.overrides.get(groupId + '/' + name) ?? globalConfig;
+          const form = this.data.copy.scriptForm;
+          const mode = config?.[form.mode];
+          const detail = mode === 1 ? form.fast : mode === 2 ? form.safe : this.data.copy.ready;
+          this.log(device, name + '  ▸  ' + detail);
         } else this.log(device, name);
       }
       return json(ok);
@@ -362,9 +361,9 @@ export class DemoSession {
       device.files.write(target, this.server.file(source));
       return;
     }
-    device.files.write(target, null);
+    if (target) device.files.write(target, null);
     for (const file of this.server.list(source))
-      this.copyScript(source + '/' + file.name, device, target + '/' + file.name, file.type === 'dir');
+      this.copyScript(pathKey(source, file.name), device, pathKey(target, file.name), file.type === 'dir');
   }
 
   private async serverFiles(action: string, request: Request, body: Fields) {
