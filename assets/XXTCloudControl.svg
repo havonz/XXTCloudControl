@@ -1,11 +1,12 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256">
-  <rect x="13" y="13" width="230" height="230" rx="53" fill="#182128" stroke="#2A3844" stroke-width="2"/>
-  <path d="M 128 134 L 128 168 M 72 168 L 72 154 Q 72 148 78 148 L 178 148 Q 184 148 184 154 L 184 168" fill="none" stroke="#267AC5" stroke-width="10" stroke-linecap="round" stroke-linejoin="round"/>
-  <path d="M 76 138 A 33 33 0 1 1 81.9 72.5 A 48 48 0 0 1 174.1 72.5 A 33 33 0 1 1 180 138 Z" fill="#267AC5"/>
-  <polygon points="86,78 170,78 160,90 135,90 135,121 128,128 121,121 121,90 96,90" fill="#FFFFFF"/>
-  <polygon points="93,96 115,96 115,123 93,110 104,103" fill="#182128"/>
-  <polygon points="163,96 141,96 141,123 163,110 152,103" fill="#182128"/>
-  <rect x="52" y="164" width="40" height="44" rx="11" fill="#FFFFFF"/>
-  <rect x="108" y="164" width="40" height="44" rx="11" fill="#FFFFFF"/>
-  <rect x="164" y="164" width="40" height="44" rx="11" fill="#FFFFFF"/>
+  <rect x="13" y="13" width="230" height="230" rx="53" fill="#1C242F" stroke="#2E3B4E" stroke-width="2"/>
+  <g transform="translate(128 128) scale(0.78) translate(-128 -128)">
+    <path d="M 68 164 A 38 38 0 1 1 73.5 88.4 A 52 52 0 0 1 182.5 88.4 A 38 38 0 1 1 188 164 Z" fill="#FFFFFF"/>
+    <g transform="translate(128 119) scale(0.268) translate(-175 -175)">
+      <path d="M85,121V67h18v54l-9,9L85,121z M247,121V67h18v54l-9,9L247,121z M13,31l36,36v54l27,27l-27,27v27l36,36V175l9-9l9,9v72l36,36V175l-27-27l27-27V67h18v234l18,18l18-18V67h18v54l27,27l-27,27v108l36-36V175l9-9l9,9v63l36-36v-27l-27-27l27-27V67l36-36H13z" fill="#1C242F"/>
+    </g>
+    <rect x="52" y="178" width="38" height="26" rx="9" fill="#45A8F5" opacity="0.65"/>
+    <rect x="109" y="186" width="38" height="26" rx="9" fill="#45A8F5"/>
+    <rect x="166" y="178" width="38" height="26" rx="9" fill="#45A8F5" opacity="0.65"/>
+  </g>
 </svg>
