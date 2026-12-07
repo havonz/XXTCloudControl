@@ -2,6 +2,7 @@ import { Component, For, Show, createSignal } from 'solid-js';
 import { GroupStoreState } from '../services/GroupStore';
 import { Device } from '../services/WebSocketService';
 import { useDialog } from './DialogContext';
+import { useToast } from './ToastContext';
 import styles from './GroupList.module.css';
 import { useScriptConfigManager } from '../hooks/useScriptConfigManager';
 import { useGroupReorder } from '../hooks/useGroupReorder';
@@ -21,10 +22,24 @@ interface GroupListProps {
 
 const GroupList: Component<GroupListProps> = (props) => {
   const dialog = useDialog();
+  const toast = useToast();
   const { t } = useI18n();
   const scriptConfigManager = useScriptConfigManager();
   const [showSettings, setShowSettings] = createSignal(false);
   const [contextMenu, setContextMenu] = createSignal<{ x: number; y: number; groupId: string } | null>(null);
+
+  const handleGroupExclusiveDevicesChange = async (e: Event) => {
+    const input = e.currentTarget as HTMLInputElement;
+    const next = input.checked;
+    // 开启前需要后端校验冲突；在后端确认前保持勾选态与真实状态一致。
+    input.checked = props.groupStore.groupExclusiveDevices();
+    const res = await props.groupStore.requestToggleGroupExclusiveDevices(next);
+    if (res.conflictModalOpened) {
+      setShowSettings(false);
+    } else if (!res.ok && res.error) {
+      toast.showError(res.error);
+    }
+  };
 
   const handleContextMenu = (e: MouseEvent, groupId: string) => {
     e.preventDefault();
@@ -213,6 +228,19 @@ const GroupList: Component<GroupListProps> = (props) => {
               onChange={(e) => props.groupStore.setGroupSortLocked(e.currentTarget.checked)}
             />
             <span>{t('group.lock_sort')}</span>
+          </label>
+          <label
+            class={styles.settingsOption}
+            classList={{ [styles.settingsOptionBusy]: props.groupStore.groupExclusiveBusy() }}
+          >
+            <input
+              type="checkbox"
+              class="themed-checkbox"
+              checked={props.groupStore.groupExclusiveDevices()}
+              disabled={props.groupStore.groupExclusiveBusy()}
+              onChange={handleGroupExclusiveDevicesChange}
+            />
+            <span>{t('group.exclusive_devices')}</span>
           </label>
         </div>
       </Show>

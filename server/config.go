@@ -11,6 +11,7 @@ import (
 	"math/big"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 )
@@ -382,9 +383,7 @@ func cloneGroupInfos(src []GroupInfo) []GroupInfo {
 	out := make([]GroupInfo, len(src))
 	for i, group := range src {
 		out[i] = group
-		if group.DeviceIDs != nil {
-			out[i].DeviceIDs = append([]string(nil), group.DeviceIDs...)
-		}
+		out[i].DeviceIDs = slices.Clone(group.DeviceIDs)
 	}
 	return out
 }
@@ -426,12 +425,7 @@ func saveGroups() error {
 }
 
 func saveGroupsSnapshot(groups []GroupInfo) error {
-	filePath := getGroupsFilePath()
-	data, err := json.MarshalIndent(groups, "", "  ")
-	if err != nil {
-		return err
-	}
-	return os.WriteFile(filePath, data, 0644)
+	return writeJSONSnapshot(getGroupsFilePath(), groups)
 }
 
 // loadGroupScriptConfigs loads group script configurations from disk
@@ -495,11 +489,30 @@ func saveAppSettingsLocked() error {
 }
 
 func saveAppSettingsSnapshot(snapshot AppSettings) error {
+	return writeJSONSnapshot(getAppSettingsFilePath(), snapshot)
+}
+
+func writeJSONSnapshot(filePath string, snapshot any) error {
 	data, err := json.MarshalIndent(snapshot, "", "  ")
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(getAppSettingsFilePath(), data, 0644)
+
+	// Keep the previous snapshot intact if writing the replacement fails.
+	tempPath := filepath.Join(filepath.Dir(filePath), "."+filepath.Base(filePath)+"-"+rand.Text())
+	file, err := os.OpenFile(tempPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0644)
+	if err != nil {
+		return err
+	}
+	defer os.Remove(tempPath)
+	_, err = file.Write(data)
+	if closeErr := file.Close(); err == nil {
+		err = closeErr
+	}
+	if err != nil {
+		return err
+	}
+	return os.Rename(tempPath, filePath)
 }
 
 // showVersion displays the build version

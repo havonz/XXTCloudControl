@@ -33,6 +33,131 @@ func (b bearerTestTransport) RoundTrip(r *http.Request) (*http.Response, error) 
 	return http.DefaultTransport.RoundTrip(req)
 }
 
+func TestCloudMCPGroupExclusiveTools(t *testing.T) {
+	setupExclusiveGroupsTest(t, []GroupInfo{
+		{ID: "target", Name: "Target", DeviceIDs: []string{"already", "duplicate"}},
+		{ID: "source", Name: "Source", DeviceIDs: []string{"duplicate", "move", "skip"}},
+	}, AppSettings{})
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	clientTransport, serverTransport := mcp.NewInMemoryTransports()
+	serverSession, err := newCloudMCPServer().Connect(ctx, serverTransport, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer serverSession.Close()
+	client := mcp.NewClient(&mcp.Implementation{Name: "test"}, nil)
+	session, err := client.Connect(ctx, clientTransport, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer session.Close()
+
+	call := func(name string, args fields, isError bool, into any) string {
+		t.Helper()
+		result, err := session.CallTool(ctx, &mcp.CallToolParams{Name: name, Arguments: args})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var payload struct {
+			OK    bool
+			Error string
+			Data  json.RawMessage
+		}
+		raw := result.Content[0].(*mcp.TextContent).Text
+		if err := json.Unmarshal([]byte(raw), &payload); err != nil || result.IsError != isError || payload.OK == isError {
+			t.Fatalf("unexpected %s result: %s (%v)", name, raw, err)
+		}
+		if into != nil {
+			if err := json.Unmarshal(payload.Data, into); err != nil {
+				t.Fatalf("decode %s data: %v (%s)", name, err, raw)
+			}
+		}
+		return payload.Error
+	}
+	business := func(name string, args fields, isError bool, into any) string {
+		t.Helper()
+		if args == nil {
+			args = fields{}
+		}
+		return call("tool_call", fields{"tool": name, "args": args}, isError, into)
+	}
+
+	const get = "backend_group_get_exclusive"
+	const set = "backend_group_set_exclusive"
+	const add = "backend_group_add_devices"
+	var info struct {
+		Tools []struct {
+			Tool     string
+			ReadOnly *bool
+		}
+	}
+	call("tool_info", fields{"tools": []string{get, set, add}}, false, &info)
+	if len(info.Tools) != 3 {
+		t.Fatalf("unexpected tools: %+v", info.Tools)
+	}
+	for i, name := range []string{get, set, add} {
+		tool := info.Tools[i]
+		if tool.Tool != name || tool.ReadOnly == nil || *tool.ReadOnly != (name == get) {
+			t.Fatalf("unexpected metadata for %s: %+v", name, tool)
+		}
+	}
+	for _, badArgs := range []fields{
+		{},
+		{"enabled": "true"},
+		{"enabled": true, "resolutions": []fields{{"deviceId": "duplicate", "keepGroupId": false}}},
+	} {
+		business(set, badArgs, true, nil)
+	}
+	business(add, fields{"groupId": "target", "deviceIds": []string{"move"}, "moveFromOtherGroups": "true"}, true, nil)
+
+	var status exclusiveStatusResponse
+	business(get, nil, false, &status)
+	assertExclusiveStatus(t, status, false, false)
+	if len(status.Conflicts) != 1 || status.Conflicts[0].DeviceID != "duplicate" {
+		t.Fatalf("unexpected conflicts: %+v", status.Conflicts)
+	}
+	status = exclusiveStatusResponse{}
+	business(set, fields{"enabled": true}, true, &status)
+	assertExclusiveStatus(t, status, false, false)
+	if status.Code != "group_exclusive_conflict" || len(status.Conflicts) != 1 {
+		t.Fatalf("unexpected rejected enable result: %+v", status)
+	}
+	status = exclusiveStatusResponse{}
+	business(set, fields{"enabled": true, "resolutions": []fields{{"deviceId": "duplicate", "keepGroupId": "target"}}}, false, &status)
+	assertExclusiveStatus(t, status, true, true)
+	if len(status.Conflicts) != 0 {
+		t.Fatalf("unexpected conflicts after enabling: %+v", status.Conflicts)
+	}
+
+	var added exclusiveAddResponse
+	message := business(add, fields{"groupId": "target", "deviceIds": []string{"skip"}}, true, &added)
+	if !strings.Contains(message, "already belong to other groups") || len(added.Conflicts) != 1 ||
+		added.Conflicts[0].GroupID != "source" || added.Conflicts[0].DeviceID != "skip" {
+		t.Fatalf("unexpected conflict result: %q, %+v", message, added)
+	}
+	for _, tc := range []struct {
+		devices, added, already []string
+	}{
+		{[]string{"skip", "new"}, []string{"new"}, nil},
+		{[]string{"skip", "already"}, nil, []string{"already"}},
+	} {
+		added = exclusiveAddResponse{}
+		business(add, fields{"groupId": "target", "deviceIds": tc.devices}, false, &added)
+		if !slices.Equal(added.AddedDeviceIDs, tc.added) || !slices.Equal(added.AlreadyInGroup, tc.already) || len(added.Conflicts) != 1 {
+			t.Fatalf("unexpected result for %v: %+v", tc.devices, added)
+		}
+	}
+	added = exclusiveAddResponse{}
+	business(add, fields{"groupId": "target", "deviceIds": []string{"move"}, "moveFromOtherGroups": true}, false, &added)
+	if !slices.Equal(added.AddedDeviceIDs, []string{"move"}) || added.MovedFromGroups["move"] != "Source" || len(added.Conflicts) != 0 {
+		t.Fatalf("unexpected move result: %+v", added)
+	}
+	status = exclusiveStatusResponse{}
+	business(set, fields{"enabled": false}, false, &status)
+	assertExclusiveStatus(t, status, false, true)
+}
+
 func TestCloudMCPAuthenticatedSession(t *testing.T) {
 	dir := setupFileHandlersTestDataDir(t)
 	oldHash := passhash

@@ -33,6 +33,25 @@ var translationCatalog = map[string][supportedLocaleCount]string{
 	"error.group.save_failed": {
 		"保存分组失败", "Failed to save groups", "儲存群組失敗", "グループを保存できませんでした", "그룹을 저장하지 못했습니다", "Không thể lưu nhóm", "No se han podido guardar los grupos", "Não foi possível salvar os grupos", "Не удалось сохранить группы", "Échec de l’enregistrement des groupes", "Gruppen konnten nicht gespeichert werden",
 	},
+	"error.group.exclusive_conflict": {
+		"存在属于多个分组的设备，请先处理冲突后再启用分组独占设备",
+		"Some devices belong to multiple groups. Resolve the conflicts before enabling exclusive group devices.",
+		"存在屬於多個群組的裝置，請先處理衝突後再啟用群組獨佔裝置",
+		"複数のグループに所属しているデバイスがあります。グループの排他モードを有効にする前に競合を解消してください。",
+		"여러 그룹에 속한 기기가 있습니다. 그룹 독점 모드를 활성화하기 전에 충돌을 해결하세요.",
+		"Một số thiết bị thuộc nhiều nhóm. Hãy giải quyết xung đột trước khi bật chế độ mỗi thiết bị chỉ thuộc một nhóm.",
+		"Algunos dispositivos pertenecen a varios grupos. Resuelve los conflictos antes de activar la exclusividad de grupos.",
+		"Alguns dispositivos pertencem a vários grupos. Resolva os conflitos antes de ativar a exclusividade de grupos.",
+		"Некоторые устройства состоят в нескольких группах. Устраните конфликты перед включением эксклюзивной привязки к группе.",
+		"Certains appareils appartiennent à plusieurs groupes. Résolvez les conflits avant d’activer l’exclusivité des groupes.",
+		"Einige Geräte gehören mehreren Gruppen an. Beheben Sie die Konflikte, bevor Sie die exklusive Gruppenzuordnung aktivieren.",
+	},
+	"error.group.exclusive_resolution_invalid": {
+		"分组冲突处理方案无效", "Invalid group conflict resolution", "群組衝突處理方案無效", "グループ競合の解消設定が無効です", "그룹 충돌 해결 설정이 올바르지 않습니다", "Phương án xử lý xung đột nhóm không hợp lệ", "Resolución de conflictos de grupo no válida", "Resolução de conflito de grupo inválida", "Недопустимое решение конфликта групп", "Résolution de conflit de groupe invalide", "Ungültige Lösung für Gruppenkonflikte",
+	},
+	"error.group.device_already_in_group": {
+		"该设备已经加入 {group} 分组", "This device is already in group {group}", "該裝置已經加入 {group} 群組", "このデバイスはすでにグループ「{group}」に所属しています", "이 기기는 이미 {group} 그룹에 속해 있습니다", "Thiết bị này đã thuộc nhóm {group}", "Este dispositivo ya pertenece al grupo {group}", "Este dispositivo já pertence ao grupo {group}", "Это устройство уже состоит в группе {group}", "Cet appareil appartient déjà au groupe {group}", "Dieses Gerät gehört bereits zur Gruppe {group}",
+	},
 	"error.group.order_required": {
 		"排序列表不能为空", "Order cannot be empty", "排序清單不能為空", "並び順を指定してください", "정렬 목록을 입력하세요", "Danh sách thứ tự không được để trống", "El orden no puede estar vacío", "A ordem não pode ficar vazia", "Порядок не может быть пустым", "L’ordre ne peut pas être vide", "Die Reihenfolge darf nicht leer sein",
 	},

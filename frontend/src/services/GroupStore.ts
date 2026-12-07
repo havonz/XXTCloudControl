@@ -1,8 +1,25 @@
-import { createSignal, createMemo, Accessor, Setter } from 'solid-js';
-import type { GroupInfo } from '../types';
+import { batch, createSignal, createMemo, Accessor, Setter } from 'solid-js';
+import type {
+  AddDevicesToGroupResult,
+  GroupExclusiveConflict,
+  GroupExclusiveResolution,
+  GroupInfo,
+} from '../types';
 import { authFetch } from './httpAuth';
 import { getCurrentLocale, translate } from '../i18n';
 import { localizeApiError } from '../utils/apiError';
+
+class ApiRequestError extends Error {
+  status: number;
+  payload: unknown;
+
+  constructor(message: string, status: number, payload: unknown) {
+    super(message);
+    this.name = 'ApiRequestError';
+    this.status = status;
+    this.payload = payload;
+  }
+}
 
 // API functions for group operations
 const api = async (url: string, options?: RequestInit) => {
@@ -15,14 +32,37 @@ const api = async (url: string, options?: RequestInit) => {
   });
   if (!response.ok) {
     const data = await response.json().catch(() => ({}));
-    throw new Error(localizeApiError(
+    const message = localizeApiError(
       data,
       (key, vars) => translate(getCurrentLocale(), key, vars),
       `Request failed: ${response.status}`,
-    ).message);
+    ).message;
+    throw new ApiRequestError(message, response.status, data);
   }
   return response.json();
 };
+
+function extractExclusiveConflictsFromError(error: unknown): GroupExclusiveConflict[] | null {
+  if (!(error instanceof ApiRequestError) || error.status !== 409) return null;
+  if (!error.payload || typeof error.payload !== 'object') return null;
+  const payload = error.payload as Record<string, unknown>;
+  if (payload.code !== 'group_exclusive_conflict' || !Array.isArray(payload.conflicts)) {
+    return null;
+  }
+  return payload.conflicts as GroupExclusiveConflict[];
+}
+
+export interface ToggleGroupExclusiveResult {
+  ok: boolean;
+  conflictModalOpened?: boolean;
+  error?: string;
+}
+
+export interface ResolveGroupExclusiveResult {
+  ok: boolean;
+  refreshedConflicts?: GroupExclusiveConflict[];
+  error?: string;
+}
 
 export interface GroupStoreState {
   groups: Accessor<GroupInfo[]>;
@@ -42,6 +82,13 @@ export interface GroupStoreState {
   setDragOverListEnd: Setter<boolean>;
   groupSortLocked: Accessor<boolean>;
   setGroupSortLocked: (value: boolean) => void;
+  groupExclusiveDevices: Accessor<boolean>;
+  groupExclusiveBusy: Accessor<boolean>;
+  groupExclusiveConflicts: Accessor<GroupExclusiveConflict[]>;
+  groupExclusiveConflictModalOpen: Accessor<boolean>;
+  setGroupExclusiveConflictModalOpen: Setter<boolean>;
+  requestToggleGroupExclusiveDevices: (nextEnabled: boolean) => Promise<ToggleGroupExclusiveResult>;
+  resolveAndEnableGroupExclusiveDevices: (resolutions: GroupExclusiveResolution[]) => Promise<ResolveGroupExclusiveResult>;
   
   // Actions
   loadGroups: () => Promise<boolean>;
@@ -49,7 +96,8 @@ export interface GroupStoreState {
   createGroup: (name: string) => Promise<boolean>;
   renameGroup: (groupId: string, name: string) => Promise<boolean>;
   deleteGroup: (groupId: string) => Promise<boolean>;
-  addDevicesToGroup: (groupId: string, deviceIds: string[]) => Promise<boolean>;
+  addDevicesToGroup: (groupId: string, deviceIds: string[], options?: { moveFromOtherGroups?: boolean }) => Promise<boolean>;
+  addDevicesToGroupDetailed: (groupId: string, deviceIds: string[], options?: { moveFromOtherGroups?: boolean }) => Promise<AddDevicesToGroupResult | null>;
   removeDevicesFromGroup: (groupId: string, deviceIds: string[]) => Promise<boolean>;
   toggleGroupChecked: (groupId: string) => void;
   bindScriptToGroup: (groupId: string, scriptPath: string) => Promise<boolean>;
@@ -74,6 +122,7 @@ export function createGroupStore(): GroupStoreState {
   let confirmedRemovalRevision = 0;
   let nextGroupLoadRequest = 0;
   let lastAppliedGroupLoadRequest = 0;
+  let exclusiveRevision = 0;
   const activeGroupLoads = new Map<number, number>();
   const confirmedRemovalRevisions = new Map<string, Map<string, number>>();
   const [groups, setGroups] = createSignal<GroupInfo[]>([]);
@@ -85,6 +134,12 @@ export function createGroupStore(): GroupStoreState {
   const [dragOverGroupId, setDragOverGroupId] = createSignal<string>('');
   const [dragOverListEnd, setDragOverListEnd] = createSignal(false);
   const [groupSortLocked, setGroupSortLocked] = createSignal(false); // Default: 不锁定排序
+
+  // Exclusive device-group mode signals
+  const [groupExclusiveDevices, setGroupExclusiveDevices] = createSignal(false);
+  const [groupExclusiveBusy, setGroupExclusiveBusy] = createSignal(false);
+  const [groupExclusiveConflicts, setGroupExclusiveConflicts] = createSignal<GroupExclusiveConflict[]>([]);
+  const [groupExclusiveConflictModalOpen, setGroupExclusiveConflictModalOpen] = createSignal(false);
 
   const groupById = createMemo(() => {
     const map = new Map<string, GroupInfo>();
@@ -322,22 +377,52 @@ export function createGroupStore(): GroupStoreState {
     }
   };
 
-  // Add devices to a group
-  const addDevicesToGroup = async (groupId: string, deviceIds: string[]): Promise<boolean> => {
+  // Add devices to a group (detailed result for exclusive-mode conflict reporting)
+  const addDevicesToGroupDetailed = async (
+    groupId: string,
+    deviceIds: string[],
+    options?: { moveFromOtherGroups?: boolean },
+  ): Promise<AddDevicesToGroupResult | null> => {
     try {
+      const payload: { deviceIds: string[]; moveFromOtherGroups?: boolean } = { deviceIds };
+      if (options?.moveFromOtherGroups) {
+        payload.moveFromOtherGroups = true;
+      }
       const data = await api(`/api/groups/${groupId}/devices`, {
         method: 'POST',
-        body: JSON.stringify({ deviceIds }),
+        body: JSON.stringify(payload),
       });
-      if (data.success) {
+      if (data && data.success !== false) {
         await loadGroups();
-        return true;
+        const result: AddDevicesToGroupResult = {
+          success: true,
+          addedDeviceIds: Array.isArray(data.addedDeviceIds) ? data.addedDeviceIds : [],
+          alreadyInGroup: Array.isArray(data.alreadyInGroup) ? data.alreadyInGroup : undefined,
+          movedFromGroups: data.movedFromGroups && typeof data.movedFromGroups === 'object' ? data.movedFromGroups : undefined,
+          conflicts: Array.isArray(data.conflicts) ? data.conflicts : undefined,
+          exclusiveEnabled: typeof data.exclusiveEnabled === 'boolean' ? data.exclusiveEnabled : groupExclusiveDevices(),
+        };
+        if (typeof data.exclusiveEnabled === 'boolean' && data.exclusiveEnabled !== groupExclusiveDevices()) {
+          exclusiveRevision++;
+          setGroupExclusiveDevices(data.exclusiveEnabled);
+        }
+        return result;
       }
-      return false;
+      return null;
     } catch (error) {
       console.error('Failed to add devices to group:', error);
-      return false;
+      return null;
     }
+  };
+
+  // Add devices to a group
+  const addDevicesToGroup = async (
+    groupId: string,
+    deviceIds: string[],
+    options?: { moveFromOtherGroups?: boolean },
+  ): Promise<boolean> => {
+    const result = await addDevicesToGroupDetailed(groupId, deviceIds, options);
+    return result !== null;
   };
 
   // Remove devices from a group
@@ -444,8 +529,74 @@ export function createGroupStore(): GroupStoreState {
     }
   };
 
+  const requestToggleGroupExclusiveDevices = async (nextEnabled: boolean): Promise<ToggleGroupExclusiveResult> => {
+    if (groupExclusiveBusy()) return { ok: false };
+    setGroupExclusiveBusy(true);
+    try {
+      const data = await api('/api/groups/exclusive', {
+        method: 'PUT',
+        body: JSON.stringify({ enabled: nextEnabled }),
+      });
+      exclusiveRevision++;
+      batch(() => {
+        setGroupExclusiveDevices(Boolean(data.enabled));
+        setGroupExclusiveConflicts([]);
+        setGroupExclusiveConflictModalOpen(false);
+      });
+      return { ok: true };
+    } catch (error) {
+      const conflicts = extractExclusiveConflictsFromError(error);
+      if (nextEnabled && conflicts && conflicts.length > 0) {
+        batch(() => {
+          setGroupExclusiveConflicts(conflicts);
+          setGroupExclusiveConflictModalOpen(true);
+        });
+        return { ok: false, conflictModalOpened: true };
+      }
+      const message = error instanceof Error ? error.message : String(error);
+      console.error('Failed to update group exclusive mode:', error);
+      return { ok: false, error: message };
+    } finally {
+      setGroupExclusiveBusy(false);
+    }
+  };
+
+  const resolveAndEnableGroupExclusiveDevices = async (
+    resolutions: GroupExclusiveResolution[],
+  ): Promise<ResolveGroupExclusiveResult> => {
+    if (groupExclusiveBusy()) return { ok: false };
+    setGroupExclusiveBusy(true);
+    try {
+      const data = await api('/api/groups/exclusive', {
+        method: 'PUT',
+        body: JSON.stringify({ enabled: true, resolutions }),
+      });
+      exclusiveRevision++;
+      await loadGroups();
+      batch(() => {
+        setGroupExclusiveDevices(Boolean(data.enabled));
+        setGroupExclusiveConflicts([]);
+        setGroupExclusiveConflictModalOpen(false);
+      });
+      return { ok: true };
+    } catch (error) {
+      const conflicts = extractExclusiveConflictsFromError(error);
+      if (conflicts && conflicts.length > 0) {
+        setGroupExclusiveConflicts(conflicts);
+        void loadGroups();
+        return { ok: false, refreshedConflicts: conflicts };
+      }
+      const message = error instanceof Error ? error.message : String(error);
+      console.error('Failed to resolve group exclusive conflicts:', error);
+      return { ok: false, error: message };
+    } finally {
+      setGroupExclusiveBusy(false);
+    }
+  };
+
   // Load group settings from backend
   const loadGroupSettings = async () => {
+    const exclusiveAtStart = exclusiveRevision;
     try {
       const data = await api('/api/app-settings');
       if (typeof data.groupMultiSelect === 'boolean') {
@@ -453,6 +604,9 @@ export function createGroupStore(): GroupStoreState {
       }
       if (typeof data.groupSortLocked === 'boolean') {
         setGroupSortLocked(data.groupSortLocked);
+      }
+      if (typeof data.groupExclusiveDevices === 'boolean' && exclusiveAtStart === exclusiveRevision) {
+        setGroupExclusiveDevices(data.groupExclusiveDevices);
       }
     } catch (error) {
       console.error('Failed to load group settings:', error);
@@ -505,12 +659,20 @@ export function createGroupStore(): GroupStoreState {
     setDragOverListEnd,
     groupSortLocked,
     setGroupSortLocked: setGroupSortLockedWithSave,
+    groupExclusiveDevices,
+    groupExclusiveBusy,
+    groupExclusiveConflicts,
+    groupExclusiveConflictModalOpen,
+    setGroupExclusiveConflictModalOpen,
+    requestToggleGroupExclusiveDevices,
+    resolveAndEnableGroupExclusiveDevices,
     loadGroups,
     loadGroupSettings,
     createGroup,
     renameGroup,
     deleteGroup,
     addDevicesToGroup,
+    addDevicesToGroupDetailed,
     removeDevicesFromGroup,
     toggleGroupChecked,
     bindScriptToGroup,

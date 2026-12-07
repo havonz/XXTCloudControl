@@ -9,6 +9,7 @@ import { FileTransferService } from './services/FileTransferService';
 import LoginForm from './components/LoginForm';
 import NewGroupModal from './components/NewGroupModal';
 import AddToGroupModal from './components/AddToGroupModal';
+import GroupExclusiveConflictModal from './components/GroupExclusiveConflictModal';
 import AsyncBoundary from './components/AsyncBoundary';
 import { useTheme } from './components/ThemeContext';
 import LanguageSelect from './components/LanguageSelect';
@@ -1105,10 +1106,35 @@ const App: Component = () => {
   });
 
   // Handle adding selected devices to a group
-  const handleAddDevicesToGroup = async (groupId: string): Promise<boolean> => {
+  const handleAddDevicesToGroup = async (
+    groupId: string,
+    options?: { moveFromOtherGroups?: boolean },
+  ): Promise<boolean> => {
     const deviceIds = selectedDevices().map(d => d.udid);
     if (deviceIds.length === 0) return false;
-    return await groupStore.addDevicesToGroup(groupId, deviceIds);
+    const result = await groupStore.addDevicesToGroupDetailed(groupId, deviceIds, options);
+    if (!result) return false;
+
+    const conflicts = result.conflicts || [];
+    if (conflicts.length > 0) {
+      for (const conflict of conflicts) {
+        if (!conflict.deviceId) continue;
+        const groupLabel = conflict.groupName?.trim() || conflict.groupId;
+        const fallback = conflict.message?.trim() || t('group.exclusive.device_already_in_group', { group: groupLabel });
+        wsService?.updateDeviceMessage(conflict.deviceId, {
+          message: fallback,
+          messageCode: 'group.exclusive.device_already_in_group',
+          messageParams: { group: groupLabel },
+        });
+      }
+      const addedCount = (result.addedDeviceIds || []).length;
+      if (addedCount > 0) {
+        toast.showWarning(t('group.exclusive.add_partial_skipped', { added: addedCount, skipped: conflicts.length }));
+      } else {
+        toast.showError(t('group.exclusive.add_all_skipped', { skipped: conflicts.length }));
+      }
+    }
+    return true;
   };
 
   const handleRemoveDevicesFromGroup = async (groupId: string, deviceIds: string[]): Promise<boolean> => {
@@ -1324,7 +1350,15 @@ const App: Component = () => {
         onClose={() => setShowAddToGroupModal(false)}
         groups={groupStore.groups()}
         selectedDeviceCount={selectedDevices().length}
+        selectedDeviceIds={selectedDevices().map(d => d.udid)}
+        groupExclusiveDevices={groupStore.groupExclusiveDevices()}
         onAddToGroup={handleAddDevicesToGroup}
+      />
+
+      <GroupExclusiveConflictModal
+        open={groupStore.groupExclusiveConflictModalOpen()}
+        onOpenChange={groupStore.setGroupExclusiveConflictModalOpen}
+        groupStore={groupStore}
       />
       
       <Show when={fileBrowserActivated()}>

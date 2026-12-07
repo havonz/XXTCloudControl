@@ -546,9 +546,10 @@ func getAppSettingsHandler(c *gin.Context) {
 // setAppSettingsHandler handles POST /api/app-settings
 func setAppSettingsHandler(c *gin.Context) {
 	var req struct {
-		SelectedScript   *string `json:"selectedScript"`
-		GroupMultiSelect *bool   `json:"groupMultiSelect"`
-		GroupSortLocked  *bool   `json:"groupSortLocked"`
+		SelectedScript        *string `json:"selectedScript"`
+		GroupMultiSelect      *bool   `json:"groupMultiSelect"`
+		GroupSortLocked       *bool   `json:"groupSortLocked"`
+		GroupExclusiveDevices *bool   `json:"groupExclusiveDevices"`
 	}
 
 	if err := c.ShouldBindJSON(&req); err != nil {
@@ -557,6 +558,16 @@ func setAppSettingsHandler(c *gin.Context) {
 	}
 
 	appSettingsMu.Lock()
+	if req.GroupExclusiveDevices != nil && *req.GroupExclusiveDevices {
+		deviceGroupsMu.RLock()
+		conflicts := findGroupExclusiveConflicts(deviceGroups)
+		deviceGroupsMu.RUnlock()
+		if len(conflicts) > 0 {
+			appSettingsMu.Unlock()
+			writeGroupExclusiveConflict(c, conflicts)
+			return
+		}
+	}
 	backupSettings := appSettings
 	if req.SelectedScript != nil {
 		appSettings.SelectedScript = *req.SelectedScript
@@ -566,6 +577,9 @@ func setAppSettingsHandler(c *gin.Context) {
 	}
 	if req.GroupSortLocked != nil {
 		appSettings.GroupSortLocked = *req.GroupSortLocked
+	}
+	if req.GroupExclusiveDevices != nil {
+		appSettings.GroupExclusiveDevices = *req.GroupExclusiveDevices
 	}
 	if err := saveAppSettingsLocked(); err != nil {
 		appSettings = backupSettings

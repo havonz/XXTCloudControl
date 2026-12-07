@@ -225,6 +225,8 @@ func main() {
 	// Device group management routes
 	r.GET("/api/groups", groupsListHandler)
 	r.POST("/api/groups", groupsCreateHandler)
+	r.GET("/api/groups/exclusive", groupsGetExclusiveHandler)
+	r.PUT("/api/groups/exclusive", groupsSetExclusiveHandler)
 	r.PUT("/api/groups/reorder", groupsReorderHandler) // Must be before :id routes
 	r.PUT("/api/groups/:id", groupsUpdateHandler)
 	r.DELETE("/api/groups/:id", groupsDeleteHandler)

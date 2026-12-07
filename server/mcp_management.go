@@ -204,6 +204,8 @@ func managementMCPOperations() []mcpOperation {
 	router := gin.New()
 	router.GET("/groups", groupsListHandler)
 	router.POST("/groups", groupsCreateHandler)
+	router.GET("/groups/exclusive", groupsGetExclusiveHandler)
+	router.PUT("/groups/exclusive", groupsSetExclusiveHandler)
 	router.PUT("/groups/reorder", groupsReorderHandler)
 	router.PUT("/groups/:id", groupsUpdateHandler)
 	router.DELETE("/groups/:id", groupsDeleteHandler)
@@ -240,6 +242,10 @@ func managementMCPOperations() []mcpOperation {
 		}
 		return result, nil
 	}
+	resolutions := fields{
+		"type":  "array",
+		"items": object(fields{"deviceId": freeText, "keepGroupId": freeText}, "deviceId", "keepGroupId"),
+	}
 	for _, g := range []struct {
 		id, method, path string
 		props            fields
@@ -249,7 +255,9 @@ func managementMCPOperations() []mcpOperation {
 		{"rename", "PUT", "/groups/:id", fields{"groupId": word, "name": word}, []string{"groupId", "name"}},
 		{"delete", "DELETE", "/groups/:id", fields{"groupId": word}, []string{"groupId"}},
 		{"reorder", "PUT", "/groups/reorder", fields{"order": names}, []string{"order"}},
-		{"add_devices", "POST", "/groups/:id/devices", fields{"groupId": word, "deviceIds": names}, []string{"groupId", "deviceIds"}},
+		{"get_exclusive", "GET", "/groups/exclusive", nil, nil},
+		{"set_exclusive", "PUT", "/groups/exclusive", fields{"enabled": boolean, "resolutions": resolutions}, []string{"enabled"}},
+		{"add_devices", "POST", "/groups/:id/devices", fields{"groupId": word, "deviceIds": names, "moveFromOtherGroups": boolean}, []string{"groupId", "deviceIds"}},
 		{"remove_devices", "DELETE", "/groups/:id/devices", fields{"groupId": word, "deviceIds": names}, []string{"groupId", "deviceIds"}},
 		{"set_script", "PUT", "/groups/:id/script", fields{"groupId": word, "scriptPath": freeText}, []string{"groupId", "scriptPath"}},
 		{"get_script_config", "GET", "/groups/:id/config", fields{"groupId": word, "scriptPath": word}, []string{"groupId", "scriptPath"}},
@@ -265,7 +273,17 @@ func managementMCPOperations() []mcpOperation {
 			if strings.HasSuffix(path, "/config") {
 				path += "?script=" + url.QueryEscape(a.str("scriptPath"))
 			}
-			return call(ctx, g.method, path, a)
+			result, err := call(ctx, g.method, path, a)
+			if err == nil && g.id == "add_devices" {
+				payload, _ := result.(map[string]any)
+				conflicts, _ := payload["conflicts"].([]any)
+				added, _ := payload["addedDeviceIds"].([]any)
+				already, _ := payload["alreadyInGroup"].([]any)
+				if len(conflicts) > 0 && len(added) == 0 && len(already) == 0 {
+					return result, errors.New("devices already belong to other groups")
+				}
+			}
+			return result, err
 		})
 	}
 	for _, spec := range []struct {

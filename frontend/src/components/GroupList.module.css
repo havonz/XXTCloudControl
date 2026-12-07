@@ -68,6 +68,9 @@
   background: var(--panel-2);
   border-radius: 8px;
   border: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
 }
 
 .settingsOption {
@@ -77,6 +80,11 @@
   font-size: 13px;
   color: var(--text);
   cursor: pointer;
+}
+
+.settingsOptionBusy {
+  opacity: 0.65;
+  cursor: wait;
 }
 
 .settingsOption input[type="checkbox"] {

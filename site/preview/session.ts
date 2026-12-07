@@ -43,6 +43,7 @@ export class DemoSession {
   private settings: Fields = {
     groupMultiSelect: false,
     groupSortLocked: true,
+    groupExclusiveDevices: false,
   };
   private token = 'preview-local-session';
   private nextId = 1;
@@ -196,7 +197,24 @@ export class DemoSession {
         ui: { isLocal: false },
       });
     if (path === 'app-settings') {
-      if (method === 'POST') Object.assign(this.settings, body);
+      if (method === 'POST') {
+        if (body.groupExclusiveDevices === true) {
+          const conflicts = this.groupExclusiveConflicts();
+          if (conflicts.length > 0) {
+            return Response.json(
+              {
+                error: 'Some devices belong to multiple groups',
+                errorCode: 'error.group.exclusive_conflict',
+                code: 'group_exclusive_conflict',
+                enabled: false,
+                conflicts,
+              },
+              { status: 409 },
+            );
+          }
+        }
+        Object.assign(this.settings, body);
+      }
       return json(this.settings);
     }
     if (path === 'groups') {
@@ -209,6 +227,60 @@ export class DemoSession {
         });
       return json({ success: true, groups: this.groups });
     }
+    if (path === 'groups/exclusive') {
+      if (method === 'GET') {
+        return json({
+          enabled: !!this.settings.groupExclusiveDevices,
+          conflicts: this.groupExclusiveConflicts(),
+        });
+      }
+      if (method === 'PUT') {
+        if (typeof body.enabled !== 'boolean') {
+          return Response.json({ error: 'Invalid request body' }, { status: 400 });
+        }
+        if (!body.enabled) {
+          this.settings.groupExclusiveDevices = false;
+          return json({ success: true, enabled: false, conflicts: [] });
+        }
+        const resolutions = Array.isArray(body.resolutions) ? body.resolutions : [];
+        const working = this.groups.map((g) => ({ ...g, deviceIds: [...g.deviceIds] }));
+        if (resolutions.length > 0) {
+          const byDevice = new Map<string, string>();
+          for (const item of resolutions) {
+            if (!item || typeof item.deviceId !== 'string') continue;
+            byDevice.set(item.deviceId, typeof item.keepGroupId === 'string' ? item.keepGroupId.trim() : '');
+          }
+          for (const [deviceId, keepGroupId] of byDevice) {
+            if (keepGroupId && !working.some((g) => g.id === keepGroupId && g.deviceIds.includes(deviceId))) {
+              return Response.json({ error: 'Invalid group conflict resolution' }, { status: 400 });
+            }
+          }
+          for (const group of working) {
+            group.deviceIds = group.deviceIds.filter((deviceId) => {
+              if (!byDevice.has(deviceId)) return true;
+              const keepGroupId = byDevice.get(deviceId) || '';
+              return keepGroupId !== '' && keepGroupId === group.id;
+            });
+          }
+        }
+        const remaining = this.groupExclusiveConflicts(working);
+        if (remaining.length > 0) {
+          return Response.json(
+            {
+              error: 'Some devices belong to multiple groups',
+              errorCode: 'error.group.exclusive_conflict',
+              code: 'group_exclusive_conflict',
+              enabled: false,
+              conflicts: remaining,
+            },
+            { status: 409 },
+          );
+        }
+        this.groups = working;
+        this.settings.groupExclusiveDevices = true;
+        return json({ success: true, enabled: true, conflicts: [] });
+      }
+    }
     if (path === 'groups/reorder') {
       this.groups
         .sort((a, b) => body.order.indexOf(a.id) - body.order.indexOf(b.id))
@@ -220,10 +292,54 @@ export class DemoSession {
       const group = this.groups.find((item) => item.id === id);
       if (!group) throw Error('ENOENT');
       if (action === 'devices') {
-        group.deviceIds =
-          method === 'DELETE'
-            ? group.deviceIds.filter((id) => !body.deviceIds.includes(id))
-            : [...new Set([...group.deviceIds, ...body.deviceIds])];
+        if (method === 'DELETE') {
+          group.deviceIds = group.deviceIds.filter((deviceId) => !body.deviceIds.includes(deviceId));
+          return json(ok);
+        }
+        const exclusive = !!this.settings.groupExclusiveDevices;
+        const moveFromOtherGroups = !!body.moveFromOtherGroups;
+        const addedDeviceIds: string[] = [];
+        const alreadyInGroup: string[] = [];
+        const movedFromGroups: Record<string, string> = {};
+        const conflicts: { deviceId: string; groupId: string; groupName: string }[] = [];
+        const uniqueIds = [...new Set<string>((body.deviceIds || []).map((v: string) => v.trim()).filter(Boolean))];
+        for (const deviceId of uniqueIds) {
+          const inTarget = group.deviceIds.includes(deviceId);
+          const otherGroup = exclusive
+            ? this.groups.find((item) => item.id !== group.id && item.deviceIds.includes(deviceId))
+            : undefined;
+          if (otherGroup) {
+            if (moveFromOtherGroups) {
+              for (const item of this.groups) {
+                if (item.id !== group.id) {
+                  item.deviceIds = item.deviceIds.filter((entry) => entry !== deviceId);
+                }
+              }
+              movedFromGroups[deviceId] = otherGroup.name || otherGroup.id;
+            } else if (!inTarget) {
+              conflicts.push({
+                deviceId,
+                groupId: otherGroup.id,
+                groupName: otherGroup.name,
+              });
+              continue;
+            }
+          }
+          if (inTarget) {
+            alreadyInGroup.push(deviceId);
+          } else {
+            group.deviceIds.push(deviceId);
+            addedDeviceIds.push(deviceId);
+          }
+        }
+        return json({
+          success: true,
+          addedDeviceIds,
+          alreadyInGroup,
+          movedFromGroups,
+          conflicts,
+          exclusiveEnabled: exclusive,
+        });
       } else if (action === 'script') group.scriptPath = body.scriptPath;
       else if (action === 'script-config') {
         const key = id + '/' + (body.scriptPath || query.get('script'));
@@ -354,6 +470,40 @@ export class DemoSession {
       return json({ success: true, results, successCount: results.length, totalCount: results.length });
     }
     return Response.json({ error: this.data.copy.requiresServer }, { status: 501 });
+  }
+
+  private groupExclusiveConflicts(source = this.groups) {
+    const memberships = new Map<string, { groupId: string; groupName: string }[]>();
+    for (const group of source) {
+      const seen = new Set<string>();
+      for (const deviceId of group.deviceIds) {
+        if (!deviceId || seen.has(deviceId)) continue;
+        seen.add(deviceId);
+        const list = memberships.get(deviceId) || [];
+        list.push({ groupId: group.id, groupName: group.name });
+        memberships.set(deviceId, list);
+      }
+    }
+    const conflicts = [];
+    for (const [deviceId, groups] of memberships) {
+      if (groups.length < 2) continue;
+      const device = this.devices.get(deviceId);
+      conflicts.push({
+        deviceId,
+        deviceName: device?.system?.name || '',
+        ip: device?.system?.ip || '',
+        port: device?.system?.port || 0,
+        missing: !device,
+        groups,
+      });
+    }
+    conflicts.sort((a, b) => {
+      if (a.missing !== b.missing) return a.missing ? 1 : -1;
+      const aName = (a.deviceName || a.deviceId).toLowerCase();
+      const bName = (b.deviceName || b.deviceId).toLowerCase();
+      return aName.localeCompare(bName) || a.deviceId.localeCompare(b.deviceId);
+    });
+    return conflicts;
   }
 
   private copyScript(source: string, device: Device, target: string, directory: boolean) {

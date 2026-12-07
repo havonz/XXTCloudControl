@@ -1,8 +1,10 @@
 package main
 
 import (
+	"cmp"
 	"fmt"
 	"net/http"
+	"slices"
 	"strings"
 	"time"
 
@@ -196,52 +198,122 @@ func groupsReorderHandler(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{"success": true})
 }
 
+type groupDeviceMembershipConflict struct {
+	DeviceID  string `json:"deviceId"`
+	GroupID   string `json:"groupId"`
+	GroupName string `json:"groupName"`
+	Message   string `json:"message"`
+}
+
 // groupsAddDevicesHandler handles POST /api/groups/:id/devices
 func groupsAddDevicesHandler(c *gin.Context) {
 	groupID := c.Param("id")
 	var req struct {
-		DeviceIDs []string `json:"deviceIds"`
+		DeviceIDs           []string `json:"deviceIds"`
+		MoveFromOtherGroups bool     `json:"moveFromOtherGroups"`
 	}
 	if err := c.ShouldBindJSON(&req); err != nil {
 		jsonError(c, http.StatusBadRequest, "Invalid request body")
 		return
 	}
 
-	deviceGroupsMu.Lock()
-	backupGroups := cloneGroupInfos(deviceGroups)
-
-	found := false
-	for i := range deviceGroups {
-		if deviceGroups[i].ID == groupID {
-			existing := make(map[string]bool)
-			for _, id := range deviceGroups[i].DeviceIDs {
-				existing[id] = true
-			}
-			for _, id := range req.DeviceIDs {
-				if !existing[id] {
-					deviceGroups[i].DeviceIDs = append(deviceGroups[i].DeviceIDs, id)
-					existing[id] = true
-				}
-			}
-			found = true
-			break
+	requested := make(map[string]struct{}, len(req.DeviceIDs))
+	deviceIDs := make([]string, 0, len(req.DeviceIDs))
+	for _, deviceID := range req.DeviceIDs {
+		deviceID = strings.TrimSpace(deviceID)
+		if _, seen := requested[deviceID]; deviceID == "" || seen {
+			continue
 		}
+		requested[deviceID] = struct{}{}
+		deviceIDs = append(deviceIDs, deviceID)
 	}
 
-	if !found {
+	appSettingsMu.RLock()
+	deviceGroupsMu.Lock()
+	target := slices.IndexFunc(deviceGroups, func(group GroupInfo) bool { return group.ID == groupID })
+	if target < 0 {
 		deviceGroupsMu.Unlock()
+		appSettingsMu.RUnlock()
 		jsonError(c, http.StatusNotFound, "Group not found")
 		return
 	}
-	if err := saveGroupsSnapshot(deviceGroups); err != nil {
-		deviceGroups = backupGroups
-		deviceGroupsMu.Unlock()
-		jsonErrorWithDetail(c, http.StatusInternalServerError, "error.group.save_failed", err.Error())
-		return
+
+	exclusive := appSettings.GroupExclusiveDevices
+	inTarget := make(map[string]bool, len(deviceGroups[target].DeviceIDs))
+	for _, deviceID := range deviceGroups[target].DeviceIDs {
+		inTarget[deviceID] = true
+	}
+	var memberships map[string][]int
+	if exclusive && len(deviceIDs) > 0 {
+		memberships = groupDeviceMemberships(deviceGroups, requested)
+	}
+
+	added := make([]string, 0)
+	alreadyInGroup := make([]string, 0)
+	movedFromGroups := make(map[string]string)
+	conflicts := make([]groupDeviceMembershipConflict, 0)
+	tr := requestTranslator(c)
+	for _, deviceID := range deviceIDs {
+		indices := memberships[deviceID]
+		other := slices.IndexFunc(indices, func(i int) bool { return deviceGroups[i].ID != groupID })
+		if other >= 0 {
+			firstOther := deviceGroups[indices[other]]
+			if req.MoveFromOtherGroups {
+				movedFromGroups[deviceID] = cmp.Or(firstOther.Name, firstOther.ID)
+			} else if !inTarget[deviceID] {
+				conflicts = append(conflicts, groupDeviceMembershipConflict{
+					DeviceID:  deviceID,
+					GroupID:   firstOther.ID,
+					GroupName: firstOther.Name,
+					Message:   tr.TRV("error.group.device_already_in_group", map[string]any{"group": cmp.Or(strings.TrimSpace(firstOther.Name), firstOther.ID)}),
+				})
+				continue
+			}
+		}
+		if inTarget[deviceID] {
+			alreadyInGroup = append(alreadyInGroup, deviceID)
+		} else {
+			added = append(added, deviceID)
+		}
+	}
+
+	if len(added) > 0 || len(movedFromGroups) > 0 {
+		workingGroups := cloneGroupInfos(deviceGroups)
+		if len(movedFromGroups) > 0 {
+			for i := range workingGroups {
+				group := &workingGroups[i]
+				if group.ID != groupID {
+					group.DeviceIDs = slices.DeleteFunc(group.DeviceIDs, func(deviceID string) bool {
+						_, moved := movedFromGroups[deviceID]
+						return moved
+					})
+				}
+			}
+		}
+		workingGroups[target].DeviceIDs = append(workingGroups[target].DeviceIDs, added...)
+		if err := saveGroupsSnapshot(workingGroups); err != nil {
+			deviceGroupsMu.Unlock()
+			appSettingsMu.RUnlock()
+			jsonErrorWithDetail(c, http.StatusInternalServerError, "error.group.save_failed", err.Error())
+			return
+		}
+		deviceGroups = workingGroups
 	}
 	deviceGroupsMu.Unlock()
+	appSettingsMu.RUnlock()
 
-	c.JSON(http.StatusOK, gin.H{"success": true})
+	result := gin.H{"success": true, "addedDeviceIds": added, "exclusiveEnabled": exclusive}
+	if exclusive || len(alreadyInGroup) > 0 {
+		result["alreadyInGroup"] = alreadyInGroup
+	}
+	if exclusive {
+		result["movedFromGroups"] = movedFromGroups
+		result["conflicts"] = conflicts
+	}
+	if len(conflicts) > 0 {
+		c.Header("Content-Language", tr.Locale())
+	}
+	c.JSON(http.StatusOK, result)
 }
 
 // groupsRemoveDevicesHandler handles DELETE /api/groups/:id/devices

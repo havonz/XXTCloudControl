@@ -130,3 +130,147 @@ describe('GroupStore device removal', () => {
     dispose();
   });
 });
+
+describe('GroupStore exclusive devices mode', () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+    vi.clearAllMocks();
+  });
+
+  it('开启独占模式遇到 409 冲突时打开冲突弹窗并保留关闭状态', async () => {
+    const authFetchMock = vi.mocked(authFetch);
+    const conflicts = [
+      {
+        deviceId: 'dev-1',
+        deviceName: 'iPhone 1',
+        missing: false,
+        groups: [
+          { groupId: 'g1', groupName: 'A' },
+          { groupId: 'g2', groupName: 'B' },
+        ],
+      },
+    ];
+    authFetchMock.mockResolvedValueOnce({
+      ok: false,
+      status: 409,
+      json: vi.fn().mockResolvedValue({
+        error: 'Some devices belong to multiple groups',
+        code: 'group_exclusive_conflict',
+        enabled: false,
+        conflicts,
+      }),
+    } as unknown as Response);
+
+    let dispose!: () => void;
+    const store = createRoot((rootDispose) => {
+      dispose = rootDispose;
+      return createGroupStore();
+    });
+
+    const result = await store.requestToggleGroupExclusiveDevices(true);
+    expect(result).toEqual({ ok: false, conflictModalOpened: true });
+    expect(store.groupExclusiveDevices()).toBe(false);
+    expect(store.groupExclusiveConflictModalOpen()).toBe(true);
+    expect(store.groupExclusiveConflicts()).toEqual(conflicts);
+    expect(authFetchMock).toHaveBeenCalledWith('/api/groups/exclusive', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ enabled: true }),
+    });
+    dispose();
+  });
+
+  it('提交冲突解决方案后原子开启独占模式并刷新分组', async () => {
+    const authFetchMock = vi.mocked(authFetch);
+    authFetchMock
+      .mockResolvedValueOnce(makeJsonResponse({ success: true, enabled: true, conflicts: [] }))
+      .mockResolvedValueOnce(makeJsonResponse({
+        groups: [
+          { id: 'g1', name: 'A', deviceIds: ['dev-1'], sortOrder: 0 },
+          { id: 'g2', name: 'B', deviceIds: [], sortOrder: 1 },
+        ],
+      }));
+
+    let dispose!: () => void;
+    const store = createRoot((rootDispose) => {
+      dispose = rootDispose;
+      return createGroupStore();
+    });
+    store.setGroupExclusiveConflictModalOpen(true);
+
+    const result = await store.resolveAndEnableGroupExclusiveDevices([
+      { deviceId: 'dev-1', keepGroupId: 'g1' },
+    ]);
+    expect(result).toEqual({ ok: true });
+    expect(store.groupExclusiveDevices()).toBe(true);
+    expect(store.groupExclusiveConflictModalOpen()).toBe(false);
+    expect(store.groupExclusiveConflicts()).toEqual([]);
+    expect(store.groups()[0].deviceIds).toEqual(['dev-1']);
+    dispose();
+  });
+
+  it('addDevicesToGroupDetailed 透传 moveFromOtherGroups 并返回冲突与部分加入明细', async () => {
+    const authFetchMock = vi.mocked(authFetch);
+    authFetchMock
+      .mockResolvedValueOnce(makeJsonResponse({
+        success: true,
+        addedDeviceIds: ['dev-3'],
+        alreadyInGroup: ['dev-2'],
+        conflicts: [{ deviceId: 'dev-1', groupId: 'g1', groupName: 'A', message: '该设备已经加入 A 分组' }],
+        exclusiveEnabled: true,
+      }))
+      .mockResolvedValueOnce(makeJsonResponse({
+        groups: [
+          { id: 'g1', name: 'A', deviceIds: ['dev-1'], sortOrder: 0 },
+          { id: 'g2', name: 'B', deviceIds: ['dev-2', 'dev-3'], sortOrder: 1 },
+        ],
+      }));
+
+    let dispose!: () => void;
+    const store = createRoot((rootDispose) => {
+      dispose = rootDispose;
+      return createGroupStore();
+    });
+
+    const result = await store.addDevicesToGroupDetailed('g2', ['dev-1', 'dev-2', 'dev-3'], {
+      moveFromOtherGroups: false,
+    });
+    expect(result?.addedDeviceIds).toEqual(['dev-3']);
+    expect(result?.conflicts).toHaveLength(1);
+    expect(store.groupExclusiveDevices()).toBe(true);
+    expect(authFetchMock).toHaveBeenNthCalledWith(1, '/api/groups/g2/devices', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ deviceIds: ['dev-1', 'dev-2', 'dev-3'] }),
+    });
+    dispose();
+  });
+
+  it('loadGroupSettings 读取 groupExclusiveDevices 且不会覆盖更新中的开关状态', async () => {
+    const authFetchMock = vi.mocked(authFetch);
+    const pendingSettings = deferred<Response>();
+    authFetchMock
+      .mockReturnValueOnce(pendingSettings.promise)
+      .mockResolvedValueOnce(makeJsonResponse({ success: true, enabled: true, conflicts: [] }));
+
+    let dispose!: () => void;
+    const store = createRoot((rootDispose) => {
+      dispose = rootDispose;
+      return createGroupStore();
+    });
+
+    const loadPromise = store.loadGroupSettings();
+    await expect(store.requestToggleGroupExclusiveDevices(true)).resolves.toEqual({ ok: true });
+    pendingSettings.resolve(makeJsonResponse({
+      groupMultiSelect: true,
+      groupSortLocked: true,
+      groupExclusiveDevices: false,
+    }));
+    await loadPromise;
+
+    expect(store.groupMultiSelect()).toBe(true);
+    expect(store.groupSortLocked()).toBe(true);
+    expect(store.groupExclusiveDevices()).toBe(true);
+    dispose();
+  });
+});

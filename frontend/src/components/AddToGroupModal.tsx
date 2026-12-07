@@ -11,14 +11,35 @@ interface AddToGroupModalProps {
   onClose: () => void;
   groups: GroupInfo[];
   selectedDeviceCount: number;
-  onAddToGroup: (groupId: string) => Promise<boolean>;
+  selectedDeviceIds?: string[];
+  groupExclusiveDevices?: boolean;
+  onAddToGroup: (groupId: string, options?: { moveFromOtherGroups?: boolean }) => Promise<boolean>;
 }
 
 const AddToGroupModal: Component<AddToGroupModalProps> = (props) => {
   const { t } = useI18n();
   const [selectedGroupId, setSelectedGroupId] = createSignal('');
+  const [moveFromOtherGroups, setMoveFromOtherGroups] = createSignal(false);
   const [isSubmitting, setIsSubmitting] = createSignal(false);
   const backdropClose = createBackdropClose(() => props.onClose());
+  const exclusiveEnabled = () => !!props.groupExclusiveDevices;
+
+  const conflictDeviceCount = createMemo(() => {
+    if (!exclusiveEnabled()) return 0;
+    const targetId = selectedGroupId();
+    const selectedIds = new Set(props.selectedDeviceIds || []);
+    if (!selectedIds.size) return 0;
+    const occupiedInOther = new Set<string>();
+    for (const group of props.groups) {
+      if (group.id === targetId) continue;
+      for (const devId of group.deviceIds || []) {
+        if (devId && selectedIds.has(devId)) {
+          occupiedInOther.add(devId);
+        }
+      }
+    }
+    return occupiedInOther.size;
+  });
 
   // Create collection for Select component
   const groupCollection = createMemo(() => 
@@ -39,13 +60,19 @@ const AddToGroupModal: Component<AddToGroupModalProps> = (props) => {
     return t('group.select_placeholder');
   });
 
-  // Auto-select first group when modal opens
+  // Keep selected group valid when modal opens; reset move flag on close or target disappearance
   createEffect(() => {
-    if (props.open && props.groups.length > 0) {
-      setSelectedGroupId(props.groups[0].id);
+    if (!props.open) {
+      setMoveFromOtherGroups(false);
       setIsSubmitting(false);
-    } else if (props.open) {
-      setSelectedGroupId('');
+      return;
+    }
+    const list = props.groups;
+    const current = selectedGroupId();
+    if (!list.some(group => group.id === current)) {
+      // 原目标消失时会自动改选其它分组，移动设备需要重新勾选。
+      setMoveFromOtherGroups(false);
+      setSelectedGroupId(list[0]?.id ?? '');
     }
   });
 
@@ -54,7 +81,9 @@ const AddToGroupModal: Component<AddToGroupModalProps> = (props) => {
     if (!groupId || isSubmitting()) return;
 
     setIsSubmitting(true);
-    const success = await props.onAddToGroup(groupId);
+    const success = await props.onAddToGroup(groupId, {
+      moveFromOtherGroups: exclusiveEnabled() && moveFromOtherGroups(),
+    });
     setIsSubmitting(false);
 
     if (success) {
@@ -121,6 +150,28 @@ const AddToGroupModal: Component<AddToGroupModalProps> = (props) => {
                 </Portal>
               </Select.Root>
             </div>
+
+            <Show when={exclusiveEnabled()}>
+              <div class={styles.exclusiveSection}>
+                <label class={styles.moveOption}>
+                  <input
+                    type="checkbox"
+                    class="themed-checkbox"
+                    checked={moveFromOtherGroups()}
+                    disabled={isSubmitting()}
+                    onChange={(e) => setMoveFromOtherGroups(e.currentTarget.checked)}
+                  />
+                  <span>{t('group.exclusive.move_from_other_groups')}</span>
+                </label>
+                <Show when={conflictDeviceCount() > 0}>
+                  <div class={styles.exclusiveHint}>
+                    {moveFromOtherGroups()
+                      ? t('group.exclusive.move_hint', { n: conflictDeviceCount() })
+                      : t('group.exclusive.skip_hint', { n: conflictDeviceCount() })}
+                  </div>
+                </Show>
+              </div>
+            </Show>
           </Show>
 
           <div class={styles.actions}>

@@ -243,9 +243,10 @@ type GroupScriptConfig struct {
 
 // AppSettings represents application-wide settings
 type AppSettings struct {
-	SelectedScript   string `json:"selectedScript"`
-	GroupMultiSelect bool   `json:"groupMultiSelect"`
-	GroupSortLocked  bool   `json:"groupSortLocked"`
+	SelectedScript        string `json:"selectedScript"`
+	GroupMultiSelect      bool   `json:"groupMultiSelect"`
+	GroupSortLocked       bool   `json:"groupSortLocked"`
+	GroupExclusiveDevices bool   `json:"groupExclusiveDevices"`
 }
 
 // Global state variables
@@ -270,7 +271,7 @@ var (
 	stateRefreshTicker *time.Ticker
 	stopStateRefresh   chan bool
 
-	// Device groups
+	// Acquire appSettingsMu before deviceGroupsMu when both are needed.
 	deviceGroups   = make([]GroupInfo, 0)
 	deviceGroupsMu sync.RWMutex
 
