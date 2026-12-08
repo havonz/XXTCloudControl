@@ -711,7 +711,7 @@
 
 .tableHeader {
   display: grid;
-  grid-template-columns: 60px 160px 200px 140px 80px 80px 100px 2fr;
+  grid-template-columns: var(--device-grid-cols, 60px 160px 200px 140px 80px 80px 100px 2fr);
   background: var(--panel-2);
   border-bottom: 1px solid var(--border);
   position: sticky;
@@ -774,12 +774,15 @@
 
 .tableRow {
   display: grid;
-  /* grid-template-columns is set inline */
+  grid-template-columns: var(--device-grid-cols, 60px 160px 200px 140px 80px 80px 100px 2fr);
   border-bottom: 1px solid var(--border);
   cursor: pointer;
   transition: background 0.2s ease;
   min-height: 28px;
   min-width: max-content;
+  box-sizing: border-box;
+  content-visibility: auto;
+  contain-intrinsic-size: auto 29px;
 }
 
 .resizeHandle {

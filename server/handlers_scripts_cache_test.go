@@ -3,12 +3,125 @@ package main
 import (
 	"bytes"
 	"encoding/base64"
+	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 )
+
+func TestConcurrentScriptPackageLoadsShareOneScan(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		cache := scriptPackageCacheStore{
+			entries: make(map[string]scriptPackageCacheEntry), maxBytes: 4096, maxEntryBytes: 4096,
+		}
+		cache.put("bundle", "v1", []scriptFileData{{Path: "main.lua", Data: "original"}})
+		release := make(chan struct{})
+		var scans atomic.Int32
+		scan := func() (string, []scriptFileData, error) {
+			scans.Add(1)
+			<-release
+			return "v1", nil, nil
+		}
+		const callers = 8
+		results := make(chan []scriptFileData, callers)
+		var wg sync.WaitGroup
+		for range callers {
+			wg.Go(func() {
+				files, err := cache.collect("bundle", scan)
+				if err != nil {
+					t.Error(err)
+				}
+				results <- files
+			})
+		}
+		synctest.Wait()
+		close(release)
+		wg.Wait()
+		if got := scans.Load(); got != 1 {
+			t.Fatalf("%d overlapping requests performed %d scans", callers, got)
+		}
+		for range callers {
+			files := <-results
+			if len(files) != 1 || files[0].Data != "original" {
+				t.Fatalf("callers shared mutable results: %+v", files)
+			}
+			files[0].Data = "changed"
+		}
+		if _, err := cache.collect("bundle", func() (string, []scriptFileData, error) {
+			return "", nil, os.ErrNotExist
+		}); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("fresh request did not rescan deleted script: %v", err)
+		}
+		files, err := cache.collect("bundle", scan)
+		if err != nil || len(files) != 1 || files[0].Data != "original" || scans.Load() != 2 {
+			t.Fatalf("fresh scan did not recover after failed scan: %+v, %v, scans=%d", files, err, scans.Load())
+		}
+	})
+}
+
+func BenchmarkConcurrentScriptPackageScan(b *testing.B) {
+	dir := b.TempDir()
+	const fileCount = 512
+	for i := range fileCount {
+		if err := os.WriteFile(filepath.Join(dir, fmt.Sprintf("part-%03d.lua", i)), []byte("return true"), 0600); err != nil {
+			b.Fatal(err)
+		}
+	}
+	const callers = 8
+	key := scriptPackageCacheKey(dir, "bundle", true, false)
+	for _, coalesced := range []bool{false, true} {
+		name := "independent_baseline"
+		if coalesced {
+			name = "coalesced"
+		}
+		b.Run(name, func(b *testing.B) {
+			cache := scriptPackageCacheStore{
+				entries: make(map[string]scriptPackageCacheEntry), maxBytes: scriptPackageCacheMaxBytes, maxEntryBytes: scriptPackageCacheMaxEntryBytes,
+			}
+			var scans atomic.Uint64
+			scan := func() (string, []scriptFileData, error) {
+				scans.Add(1)
+				return scanScriptFilesForPackage(dir, "bundle", true, false)
+			}
+			if _, err := cache.collect(key, scan); err != nil {
+				b.Fatal(err)
+			}
+			scans.Store(0)
+			for b.Loop() {
+				start := make(chan struct{})
+				var wg sync.WaitGroup
+				for range callers {
+					wg.Go(func() {
+						<-start
+						if coalesced {
+							if files, err := cache.collect(key, scan); err != nil || len(files) != fileCount {
+								b.Errorf("coalesced scan returned %d files, err=%v", len(files), err)
+							}
+							return
+						}
+						signature, _, err := scan()
+						if err != nil {
+							b.Error(err)
+							return
+						}
+						if files, ok := cache.get(key, signature); !ok || len(files) != fileCount {
+							b.Errorf("independent scan returned %d files, hit=%t", len(files), ok)
+						}
+					})
+				}
+				close(start)
+				wg.Wait()
+			}
+			b.ReportMetric(float64(scans.Load())/float64(b.N), "walks/batch")
+		})
+	}
+}
 
 func resetScriptPackageCacheForTest() {
 	scriptPackageCache.Lock()

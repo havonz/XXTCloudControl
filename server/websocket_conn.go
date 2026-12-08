@@ -5,6 +5,7 @@ import (
 	"log"
 	"net"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/gorilla/websocket"
@@ -23,13 +24,17 @@ type websocketWrite struct {
 	payloads    [][]byte
 	result      chan error
 	beforeWrite func() error
+	progressKey string
 }
 
 type SafeConn struct {
 	conn              *websocket.Conn
 	deviceSession     uint64 // 首次登记时在全局 mu 下分配，此后随连接固定。
+	lastSeenPingRound atomic.Int64
 	mu                sync.Mutex
 	writeQueue        []websocketWrite
+	writeQueueHead    uint64
+	queuedProgress    map[string]uint64
 	writeActive       bool
 	writeClosed       chan struct{}
 	writeErr          error
@@ -81,6 +86,11 @@ func (sc *SafeConn) enqueueWrite(message websocketWrite) error {
 		sc.mu.Unlock()
 		return err
 	}
+	if position, exists := sc.queuedProgress[message.progressKey]; exists {
+		sc.writeQueue[position-sc.writeQueueHead].payloads = message.payloads
+		sc.mu.Unlock()
+		return nil
+	}
 	if len(sc.writeQueue) >= websocketWriteQueueCapacity {
 		sc.mu.Unlock()
 		// 不能让广播方等待慢连接腾出空间，也不能丢掉单条键盘命令或二进制分片后继续通信。
@@ -89,6 +99,16 @@ func (sc *SafeConn) enqueueWrite(message websocketWrite) error {
 	}
 	if sc.writeClosed == nil {
 		sc.writeClosed = make(chan struct{})
+	}
+	if message.progressKey == "" {
+		// An ordinary frame is a FIFO boundary. A later update must not
+		// replace progress queued before a completion or control frame.
+		clear(sc.queuedProgress)
+	} else {
+		if sc.queuedProgress == nil {
+			sc.queuedProgress = make(map[string]uint64)
+		}
+		sc.queuedProgress[message.progressKey] = sc.writeQueueHead + uint64(len(sc.writeQueue))
 	}
 	sc.writeQueue = append(sc.writeQueue, message)
 	startWriter := !sc.writeActive
@@ -111,6 +131,10 @@ func (sc *SafeConn) writePump() {
 			return
 		}
 		message := sc.writeQueue[0]
+		if position, exists := sc.queuedProgress[message.progressKey]; exists && position == sc.writeQueueHead {
+			delete(sc.queuedProgress, message.progressKey)
+		}
+		sc.writeQueueHead++
 		sc.writeQueue[0] = websocketWrite{}
 		sc.writeQueue = sc.writeQueue[1:]
 		sc.mu.Unlock()
@@ -165,6 +189,7 @@ func (sc *SafeConn) closeWithError(err error) error {
 	}
 	sc.writeErr = err
 	sc.writeQueue = nil
+	sc.queuedProgress = nil
 	if sc.writeClosed == nil {
 		sc.writeClosed = make(chan struct{})
 	}

@@ -517,7 +517,7 @@ func TestMCPConcurrentRequestsBoundToConnections(t *testing.T) {
 	run := func(conn *SafeConn, id string) <-chan internalHTTPBinResponse {
 		ch := make(chan internalHTTPBinResponse, 1)
 		go func() {
-			r, e := deviceHTTP(ctx, conn, id, "GET", "/test", nil, nil, nil)
+			r, e := deviceHTTP(ctx, conn, id, "GET", "/test", nil, nil, nil, nil)
 			if e != nil {
 				r.Error = e.Error()
 			}
@@ -569,7 +569,7 @@ func TestMCPRequestCancellationAfterMetadata(t *testing.T) {
 	}
 	result := make(chan error, 1)
 	go func() {
-		_, err := deviceHTTP(ctx, conn, "device", "POST", "/api/key/press", nil, nil, []byte("test"))
+		_, err := deviceHTTP(ctx, conn, "device", "POST", "/api/key/press", nil, nil, []byte("test"), nil)
 		result <- err
 	}()
 	<-meta

@@ -257,6 +257,7 @@ func installLanControlArchivePath(dataDir, archivePath, sourceName, installName 
 	}
 
 	scriptsDir := filepath.Join(dataDir, "scripts")
+	defer invalidateManagedDirectorySnapshots()
 	if err := os.MkdirAll(scriptsDir, 0o755); err != nil {
 		return lanControlArchiveInstallResult{}, err
 	}

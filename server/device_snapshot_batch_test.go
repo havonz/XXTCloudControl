@@ -2,15 +2,18 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -43,14 +46,17 @@ func resetInternalHTTPBinState(t *testing.T) {
 
 	internalHTTPBinMu.Lock()
 	requestsBackup := internalHTTPBinRequests
+	requestsByConnBackup := internalHTTPBinRequestsByConn
 
 	internalHTTPBinRequests = make(map[string]*internalHTTPBinRequestState)
+	internalHTTPBinRequestsByConn = make(map[*SafeConn]map[string]*internalHTTPBinRequestState)
 
 	internalHTTPBinMu.Unlock()
 
 	t.Cleanup(func() {
 		internalHTTPBinMu.Lock()
 		internalHTTPBinRequests = requestsBackup
+		internalHTTPBinRequestsByConn = requestsByConnBackup
 
 		internalHTTPBinMu.Unlock()
 	})
@@ -58,7 +64,10 @@ func resetInternalHTTPBinState(t *testing.T) {
 
 func TestSnapshotSaveBatchHandlerWritesScreenshotAndSanitizesPath(t *testing.T) {
 	gin.SetMode(gin.TestMode)
-	setupFileHandlersTestDataDir(t)
+	dataDir := setupFileHandlersTestDataDir(t)
+	if err := os.WriteFile(filepath.Join(dataDir, ".snapshot-staging"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
 
 	conn := &SafeConn{}
 	setupSnapshotBatchDeviceState(t,
@@ -75,14 +84,15 @@ func TestSnapshotSaveBatchHandlerWritesScreenshotAndSanitizesPath(t *testing.T) 
 	)
 
 	originalCapture := captureDeviceScreenshot
-	captureDeviceScreenshot = func(udid, requestLanguage string, timeout time.Duration) ([]byte, error) {
+	captureDeviceScreenshot = func(_ context.Context, _ *SafeConn, udid, requestLanguage string, file *os.File) error {
 		if udid != "device-1" {
-			t.Fatalf("unexpected udid: %s", udid)
+			return fmt.Errorf("unexpected udid: %s", udid)
 		}
 		if requestLanguage != "" {
-			t.Fatalf("unexpected request language: %s", requestLanguage)
+			return fmt.Errorf("unexpected request language: %s", requestLanguage)
 		}
-		return []byte("png-data"), nil
+		_, err := file.WriteString("png-data")
+		return err
 	}
 	t.Cleanup(func() {
 		captureDeviceScreenshot = originalCapture
@@ -141,11 +151,12 @@ func TestSnapshotSaveBatchHandlerReturnsPerDeviceFailures(t *testing.T) {
 	)
 
 	originalCapture := captureDeviceScreenshot
-	captureDeviceScreenshot = func(udid, requestLanguage string, timeout time.Duration) ([]byte, error) {
+	captureDeviceScreenshot = func(_ context.Context, _ *SafeConn, udid, _ string, file *os.File) error {
 		if udid == "device-online" {
-			return nil, errors.New("capture failed")
+			return errors.New("capture failed")
 		}
-		return []byte("png-data"), nil
+		_, err := file.WriteString("png-data")
+		return err
 	}
 	t.Cleanup(func() {
 		captureDeviceScreenshot = originalCapture
@@ -183,6 +194,7 @@ func TestSnapshotSaveBatchHandlerReturnsPerDeviceFailures(t *testing.T) {
 
 func TestSnapshotSaveBatchHandlerPreservesDeviceLanguageFallbackSemantics(t *testing.T) {
 	gin.SetMode(gin.TestMode)
+	setupFileHandlersTestDataDir(t)
 
 	conn := &SafeConn{}
 	setupSnapshotBatchDeviceState(t,
@@ -200,9 +212,9 @@ func TestSnapshotSaveBatchHandlerPreservesDeviceLanguageFallbackSemantics(t *tes
 
 	capturedLanguages := make(chan string, 1)
 	originalCapture := captureDeviceScreenshot
-	captureDeviceScreenshot = func(udid, requestLanguage string, timeout time.Duration) ([]byte, error) {
+	captureDeviceScreenshot = func(_ context.Context, _ *SafeConn, _, requestLanguage string, _ *os.File) error {
 		capturedLanguages <- requestLanguage
-		return nil, errors.New("capture failed")
+		return errors.New("capture failed")
 	}
 	t.Cleanup(func() {
 		captureDeviceScreenshot = originalCapture
@@ -299,10 +311,11 @@ func TestSnapshotSaveBatchHandlerKeepsLocalesRequestScoped(t *testing.T) {
 	captures := make(chan captureCall, len(deviceIDs))
 	releaseCaptures := make(chan struct{})
 	originalCapture := captureDeviceScreenshot
-	captureDeviceScreenshot = func(udid, requestLanguage string, timeout time.Duration) ([]byte, error) {
+	captureDeviceScreenshot = func(_ context.Context, _ *SafeConn, udid, requestLanguage string, file *os.File) error {
 		captures <- captureCall{udid: udid, locale: requestLanguage}
 		<-releaseCaptures
-		return []byte("png-data"), nil
+		_, err := file.WriteString("png-data")
+		return err
 	}
 	t.Cleanup(func() {
 		captureDeviceScreenshot = originalCapture
@@ -386,6 +399,188 @@ func TestSnapshotSaveBatchHandlerKeepsLocalesRequestScoped(t *testing.T) {
 	}
 }
 
+func TestSnapshotSaveStreamsOutOfOrderChunksAndPublishesAtomically(t *testing.T) {
+	dataDir := setupFileHandlersTestDataDir(t)
+	resetInternalHTTPBinState(t)
+	stagingDir := filepath.Join(dataDir, ".snapshot-staging")
+	chunks := make([][]byte, 33)
+	var want []byte
+	for i := range chunks {
+		size := internalHTTPBinChunkSize
+		switch i {
+		case 0:
+			size -= 7 // 较短的首分片要求保留按序拼接语义。
+		case len(chunks) - 1:
+			size = 31
+		}
+		chunks[i] = bytes.Repeat([]byte{byte(i + 1)}, size)
+		want = append(want, chunks[i]...)
+	}
+
+	conn := &SafeConn{}
+	conn.writeMessageHook = func(_ int, payload []byte) error {
+		id, err := snapshotRequestIDFromWire(payload)
+		if err != nil {
+			return err
+		}
+		last := uint32(len(chunks) - 1)
+		total := uint32(len(chunks))
+		handleInternalHTTPResponseBinChunk(conn, id, last, total, chunks[last])
+		staged, err := os.ReadDir(stagingDir)
+		if err != nil || len(staged) != 1 {
+			return fmt.Errorf("staging entries: %v, %v", staged, err)
+		}
+		info, err := staged[0].Info()
+		if err != nil || info.Size() != int64(last)*internalHTTPBinChunkSize+int64(len(chunks[last])) {
+			return fmt.Errorf("first received chunk was not written to disk: %v, %v", info, err)
+		}
+		if _, err := os.Stat(filepath.Join(dataDir, "files", "snapshots")); !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("snapshot appeared before completion: %v", err)
+		}
+		handleInternalHTTPResponseBinChunk(conn, id, last, total, []byte("duplicate"))
+		for i := int(last) - 1; i >= 0; i-- {
+			handleInternalHTTPResponseBinChunk(conn, id, uint32(i), total, chunks[i])
+		}
+		if !handleInternalHTTPResponseBinMeta(conn, Message{Type: "http/response-bin", Body: map[string]any{
+			"requestId": id, "statusCode": http.StatusOK, "bodySize": len(want),
+		}}) {
+			return errors.New("response metadata was not consumed")
+		}
+		return nil
+	}
+	defer conn.Close()
+	setupSnapshotBatchDeviceState(t, map[string]*SafeConn{"stream": conn}, nil, map[*SafeConn]string{conn: "stream"})
+
+	result := saveSingleDeviceSnapshot(t.Context(), "stream", "zh-CN")
+	if !result.OK {
+		t.Fatalf("save snapshot failed: %+v", result)
+	}
+	got, err := os.ReadFile(filepath.Join(dataDir, filepath.FromSlash(result.Path)))
+	if err != nil || !bytes.Equal(got, want) {
+		t.Fatalf("saved snapshot mismatch: read %d bytes, expected %d, error %v", len(got), len(want), err)
+	}
+	if staged, err := os.ReadDir(stagingDir); err != nil || len(staged) != 0 {
+		t.Fatalf("staging entries after publication: %v, %v", staged, err)
+	}
+}
+
+func TestSnapshotSaveCleansUpPartialResponses(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		wantDetail string
+	}{
+		{"invalid response size", "response body size mismatch"},
+		{"device error", "capture denied"},
+		{"cancellation", "context canceled"},
+		{"timeout", "context deadline exceeded"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dataDir := setupFileHandlersTestDataDir(t)
+			resetInternalHTTPBinState(t)
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			if tc.name == "timeout" {
+				var stop context.CancelFunc
+				ctx, stop = context.WithTimeout(ctx, 150*time.Millisecond)
+				defer stop()
+			}
+			conn := &SafeConn{}
+			idSent := make(chan string, 1)
+			conn.writeMessageHook = func(_ int, payload []byte) error {
+				id, err := snapshotRequestIDFromWire(payload)
+				if err != nil {
+					return err
+				}
+				chunk := []byte(`{"error":"capture denied"}`)
+				if !handleInternalHTTPResponseBinChunk(conn, id, 0, 1, chunk) {
+					return errors.New("response chunk was not consumed")
+				}
+				idSent <- id
+				var status, size int
+				switch tc.name {
+				case "cancellation":
+					cancel()
+					return nil
+				case "timeout":
+					return nil
+				case "invalid response size":
+					status, size = http.StatusOK, len(chunk)+1
+				case "device error":
+					status, size = http.StatusForbidden, len(chunk)
+				}
+				handleInternalHTTPResponseBinMeta(conn, Message{Type: "http/response-bin", Body: map[string]any{
+					"requestId": id, "statusCode": status, "bodySize": size,
+				}})
+				return nil
+			}
+			defer conn.Close()
+			setupSnapshotBatchDeviceState(t, map[string]*SafeConn{"stream": conn}, nil, map[*SafeConn]string{conn: "stream"})
+
+			result := saveSingleDeviceSnapshot(ctx, "stream", "")
+			if result.OK || result.Path != "" || result.errorSpec.Detail != tc.wantDetail {
+				t.Fatalf("unexpected save result: %+v", result)
+			}
+			select {
+			case id := <-idSent:
+				assertInternalHTTPBinRequestRemoved(t, conn, id)
+				if !handleInternalHTTPResponseBinChunk(conn, id, 0, 1, []byte("late")) {
+					t.Fatal("late internal frame was forwarded")
+				}
+			default:
+				t.Fatal("device did not send a partial response")
+			}
+			if staged, err := os.ReadDir(filepath.Join(dataDir, ".snapshot-staging")); err != nil || len(staged) != 0 {
+				t.Fatalf("staging entries after error: %v, %v", staged, err)
+			}
+			if _, err := os.Stat(filepath.Join(dataDir, "files", "snapshots")); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("snapshot appeared after failed response: %v", err)
+			}
+		})
+	}
+}
+
+func snapshotRequestIDFromWire(payload []byte) (string, error) {
+	var msg struct {
+		Body struct {
+			RequestID string `json:"requestId"`
+		} `json:"body"`
+	}
+	if err := json.Unmarshal(payload, &msg); err != nil {
+		return "", err
+	}
+	if msg.Body.RequestID == "" {
+		return "", errors.New("forwarded request is missing requestId")
+	}
+	return msg.Body.RequestID, nil
+}
+
+func TestSnapshotCaptureLimiterEnforcesDeviceWorkersAndByteBudget(t *testing.T) {
+	limiter := newSnapshotCaptureLimiter(2, 8)
+	if err := limiter.acquire(t.Context(), "first", 6); err != nil {
+		t.Fatal(err)
+	}
+	assertBlocked := func(device string, bytes int64) {
+		t.Helper()
+		ctx, cancel := context.WithTimeout(t.Context(), 20*time.Millisecond)
+		defer cancel()
+		if err := limiter.acquire(ctx, device, bytes); !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("device %s unexpectedly admitted: %v", device, err)
+		}
+	}
+	assertBlocked("first", 1)
+	assertBlocked("second", 3)
+	if err := limiter.acquire(t.Context(), "second", 1); err != nil {
+		t.Fatal(err)
+	}
+	assertBlocked("third", 1)
+	limiter.release("first", 6)
+	if err := limiter.acquire(t.Context(), "third", 7); err != nil {
+		t.Fatal(err)
+	}
+	limiter.release("third", 7)
+	limiter.release("second", 1)
+}
+
 func TestRequestDeviceHTTPBinForwardsHeadersUnchanged(t *testing.T) {
 	resetInternalHTTPBinState(t)
 
@@ -426,7 +621,11 @@ func TestRequestDeviceHTTPBinForwardsHeadersUnchanged(t *testing.T) {
 		map[*SafeConn]string{conn: "device-headers"},
 	)
 
-	response, err := requestDeviceHTTPBin(
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	response, err := deviceHTTP(
+		ctx,
+		conn,
 		"device-headers",
 		"GET",
 		"/api/screen/snapshot",
@@ -435,10 +634,11 @@ func TestRequestDeviceHTTPBinForwardsHeadersUnchanged(t *testing.T) {
 			"Accept-Language": "pt-BR",
 			"X-Test":          "preserved",
 		},
-		time.Second,
+		nil,
+		nil,
 	)
 	if err != nil {
-		t.Fatalf("requestDeviceHTTPBin returned error: %v", err)
+		t.Fatalf("deviceHTTP returned error: %v", err)
 	}
 	if response.StatusCode != http.StatusNoContent {
 		t.Fatalf("unexpected response status: %d", response.StatusCode)
@@ -492,9 +692,19 @@ func TestRequestDeviceScreenshotOmitsAcceptLanguageWhenUnspecified(t *testing.T)
 		map[*SafeConn]string{conn: "device-fallback"},
 	)
 
-	data, err := requestDeviceScreenshotViaHTTPBin("device-fallback", "  ", time.Second)
+	file, err := os.CreateTemp(t.TempDir(), "snapshot-")
 	if err != nil {
+		t.Fatal(err)
+	}
+	defer file.Close()
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	if err := requestDeviceScreenshotViaHTTPBin(ctx, conn, "device-fallback", "  ", file); err != nil {
 		t.Fatalf("requestDeviceScreenshotViaHTTPBin returned error: %v", err)
+	}
+	data, err := os.ReadFile(file.Name())
+	if err != nil {
+		t.Fatal(err)
 	}
 	if !bytes.Equal(data, []byte("png-data")) {
 		t.Fatalf("unexpected screenshot data: %q", data)
@@ -515,7 +725,7 @@ func TestInternalHTTPBinRequestCollectsChunksAndCompletes(t *testing.T) {
 	)
 
 	requestID := "00112233445566778899aabbccddeeff"
-	req := registerInternalHTTPBinRequest(requestID, "device-1", conn)
+	req := registerInternalHTTPBinRequest(requestID, "device-1", conn, nil)
 	firstChunk := bytes.Repeat([]byte("a"), internalHTTPBinChunkSize)
 	secondChunk := []byte("bc")
 
@@ -557,13 +767,7 @@ func TestInternalHTTPBinRequestCollectsChunksAndCompletes(t *testing.T) {
 		t.Fatalf("unexpected body length: got=%d want=%d", len(req.Result.Body), len(expectedBody))
 	}
 
-	internalHTTPBinMu.Lock()
-	_, active := internalHTTPBinRequests[requestID]
-
-	internalHTTPBinMu.Unlock()
-	if active {
-		t.Fatalf("request should be removed after completion")
-	}
+	assertInternalHTTPBinRequestRemoved(t, conn, requestID)
 }
 
 func TestAbortInternalHTTPBinRequestsForDevice(t *testing.T) {
@@ -571,7 +775,9 @@ func TestAbortInternalHTTPBinRequestsForDevice(t *testing.T) {
 
 	requestID := "ffeeddccbbaa99887766554433221100"
 	conn := &SafeConn{}
-	req := registerInternalHTTPBinRequest(requestID, "device-2", conn)
+	req := registerInternalHTTPBinRequest(requestID, "device-2", conn, nil)
+	otherConn := &SafeConn{}
+	other := registerInternalHTTPBinRequest("00112233445566778899aabbccddeeff", "device-2", otherConn, nil)
 
 	abortInternalHTTPBinRequestsForDevice(conn, "device disconnected")
 
@@ -585,11 +791,47 @@ func TestAbortInternalHTTPBinRequestsForDevice(t *testing.T) {
 		t.Fatalf("unexpected abort error: %q", req.Result.Error)
 	}
 
+	assertInternalHTTPBinRequestRemoved(t, conn, requestID)
+	select {
+	case <-other.Done:
+		t.Fatal("disconnect also aborted the replacement connection")
+	default:
+	}
+	finalizeInternalHTTPBinRequest(other, internalHTTPBinResponse{})
+}
+
+func TestInternalHTTPBinRequestDisconnectRacesWithResponse(t *testing.T) {
+	resetInternalHTTPBinState(t)
+	conn := &SafeConn{}
+	setupSnapshotBatchDeviceState(t, map[string]*SafeConn{"device": conn}, nil, map[*SafeConn]string{conn: "device"})
+	const id = internalIDPrefix + "00112233445566778899aabb"
+	for range 32 {
+		req := registerInternalHTTPBinRequest(id, "device", conn, nil)
+		var wg sync.WaitGroup
+		wg.Go(func() {
+			abortInternalHTTPBinRequestsForDevice(conn, "device disconnected")
+		})
+		wg.Go(func() {
+			handleInternalHTTPResponseBinChunk(conn, id, 0, 1, []byte("ok"))
+			handleInternalHTTPResponseBinMeta(conn, Message{Type: "http/response-bin", Body: map[string]any{
+				"requestId": id, "bodySize": 2, "statusCode": http.StatusOK,
+			}})
+		})
+		<-req.Done
+		if req.Result.Error != "device disconnected" && (req.Result.StatusCode != http.StatusOK || string(req.Result.Body) != "ok") {
+			t.Errorf("unexpected result: %+v", req.Result)
+		}
+		wg.Wait()
+		assertInternalHTTPBinRequestRemoved(t, conn, id)
+	}
+}
+
+func assertInternalHTTPBinRequestRemoved(t *testing.T, conn *SafeConn, id string) {
+	t.Helper()
 	internalHTTPBinMu.Lock()
-	_, active := internalHTTPBinRequests[requestID]
-	internalHTTPBinMu.Unlock()
-	if active {
-		t.Fatalf("request should be removed after abort")
+	defer internalHTTPBinMu.Unlock()
+	if internalHTTPBinRequests[id] != nil || internalHTTPBinRequestsByConn[conn] != nil {
+		t.Fatalf("request %s is still indexed after completion", id)
 	}
 }
 
@@ -628,7 +870,7 @@ func TestInternalHTTPBinRequestRejectsOversizedBodyMeta(t *testing.T) {
 	)
 
 	requestID := "1234567890abcdef1234567890abcdef"
-	req := registerInternalHTTPBinRequest(requestID, "device-4", conn)
+	req := registerInternalHTTPBinRequest(requestID, "device-4", conn, nil)
 
 	if !handleInternalHTTPResponseBinMeta(conn, Message{
 		Type: "http/response-bin",
@@ -663,7 +905,7 @@ func TestInternalHTTPBinRequestRejectsExcessiveChunkCount(t *testing.T) {
 	)
 
 	requestID := "fedcba0987654321fedcba0987654321"
-	req := registerInternalHTTPBinRequest(requestID, "device-5", conn)
+	req := registerInternalHTTPBinRequest(requestID, "device-5", conn, nil)
 
 	if !handleInternalHTTPResponseBinChunk(conn, requestID, 0, maxInternalHTTPBinChunksForBody(internalHTTPBinMaxBodySize)+1, []byte("boom")) {
 		t.Fatalf("expected invalid chunk count to be consumed")

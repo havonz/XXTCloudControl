@@ -3,6 +3,8 @@ package main
 import (
 	"reflect"
 	"sync"
+
+	"golang.org/x/sync/singleflight"
 )
 
 const (
@@ -20,6 +22,7 @@ type scriptPackageCacheEntry struct {
 
 type scriptPackageCacheStore struct {
 	sync.Mutex
+	scans         singleflight.Group
 	entries       map[string]scriptPackageCacheEntry
 	totalBytes    int64
 	useSequence   uint64
@@ -31,6 +34,33 @@ var scriptPackageCache = scriptPackageCacheStore{
 	entries:       make(map[string]scriptPackageCacheEntry),
 	maxBytes:      scriptPackageCacheMaxBytes,
 	maxEntryBytes: scriptPackageCacheMaxEntryBytes,
+}
+
+func (cache *scriptPackageCacheStore) collect(key string, scan func() (string, []scriptFileData, error)) ([]scriptFileData, error) {
+	// Only overlapping requests share a walk. The next request must check for edits on disk.
+	result, err, shared := cache.scans.Do(key, func() (any, error) {
+		signature, scannedFiles, err := scan()
+		if err != nil {
+			return nil, err
+		}
+		if files, ok := cache.get(key, signature); ok {
+			return files, nil
+		}
+		files, err := collectScannedScriptFiles(scannedFiles)
+		if err != nil {
+			return nil, err
+		}
+		cache.put(key, signature, files)
+		return files, nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	files := result.([]scriptFileData)
+	if shared {
+		files = cloneScriptFileDataSlice(files)
+	}
+	return files, nil
 }
 
 func (cache *scriptPackageCacheStore) get(key, signature string) ([]scriptFileData, bool) {

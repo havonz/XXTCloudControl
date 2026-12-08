@@ -28,7 +28,8 @@ var upgrader = websocket.Upgrader{
 const binaryHeaderSize = 24
 const stateRefreshIdleInterval = 300 * time.Second
 
-var lastStateRefreshWithoutControllersUnix int64
+var lastStateRefreshWithoutControllersUnix atomic.Int64
+var devicePingRound atomic.Int64
 var serverInstanceID = uuid.NewString()
 
 func parseBinaryHeader(data []byte) (string, uint32, uint32, bool) {
@@ -657,43 +658,9 @@ func getDeviceLifeLimit() int {
 	return DefaultDeviceLife
 }
 
-// resetDeviceLife resets a device's life counter to default
-func resetDeviceLife(conn *SafeConn) {
-	mu.Lock()
-	defer mu.Unlock()
-
-	if udid, exists := deviceLinksMap[conn]; exists {
-		deviceLife[udid] = getDeviceLifeLimit()
-	}
-}
-
-// checkAndUpdateDeviceLife checks and updates all device life counters
-func checkAndUpdateDeviceLife() {
-	disconnectTargets := make([]deviceTarget, 0)
-
-	mu.Lock()
-	for udid, life := range deviceLife {
-		if life <= 0 {
-			wsDebugf("Device %s life exhausted, will disconnect", udid)
-			if deviceConn, exists := deviceLinks[udid]; exists {
-				disconnectTargets = append(disconnectTargets, deviceTarget{
-					udid: udid,
-					conn: deviceConn,
-				})
-			}
-			continue
-		}
-		deviceLife[udid] = life - 1
-	}
-	mu.Unlock()
-
-	for _, target := range disconnectTargets {
-		go func(dc *SafeConn, deviceUDID string) {
-			wsDebugf("Disconnecting device %s due to life exhaustion", deviceUDID)
-			dc.Close()
-			handleDisconnection(dc)
-		}(target.conn, target.udid)
-	}
+func noteDeviceActivity(conn *SafeConn) {
+	// Count ping rounds so ping_timeout keeps its existing unit and boundary.
+	conn.lastSeenPingRound.Store(devicePingRound.Load())
 }
 
 // handleWebSocketConnection handles WebSocket connections
@@ -712,7 +679,7 @@ func handleWebSocketConnection(c *gin.Context) {
 	// Count PONG frames as liveness signals to avoid false disconnects when
 	// device has no frequent text/binary traffic.
 	safeConn.conn.SetPongHandler(func(string) error {
-		resetDeviceLife(safeConn)
+		noteDeviceActivity(safeConn)
 		return nil
 	})
 
@@ -727,7 +694,7 @@ func handleWebSocketConnection(c *gin.Context) {
 			break
 		}
 
-		resetDeviceLife(safeConn)
+		noteDeviceActivity(safeConn)
 
 		if messageType == websocket.BinaryMessage {
 			handleBinaryMessage(safeConn, messageBytes)
@@ -1094,10 +1061,11 @@ func handleMessage(conn *SafeConn, data Message) error {
 
 		var deviceConns map[string]*SafeConn
 		mu.Lock()
-		binaryRoutes[httpReq.RequestID] = &BinaryRoute{
+		binaryRoutes.registerLocked(httpReq.RequestID, &BinaryRoute{
 			Controller: conn,
 			Devices:    httpReq.Devices,
-		}
+			idleLimit:  binaryHTTPRouteIdleLimit(httpReq.TimeoutMs),
+		})
 		deviceConns = snapshotDeviceConnsByIDsLocked(httpReq.Devices, nil)
 		mu.Unlock()
 
@@ -1213,47 +1181,42 @@ func handleMessage(conn *SafeConn, data Message) error {
 		}
 
 		var (
-			controllerCount int
-			routeController *SafeConn
-			controllerList  []*SafeConn
+			route          *BinaryRoute
+			controllerList []*SafeConn
 		)
 		mu.RLock()
-		controllerCount = len(controllers)
-		if requestId != "" {
-			if route, exists := binaryRoutes[requestId]; exists && route.Controller != nil {
-				routeController = route.Controller
-			}
-		}
-		controllerList = snapshotControllerConnsLocked()
-		mu.RUnlock()
-
-		if controllerCount == 0 {
+		if len(controllers) == 0 {
+			mu.RUnlock()
 			return nil
 		}
+		route = binaryRoutes.byRequest[requestId]
+		if route != nil {
+			route.touch()
+		} else {
+			controllerList = snapshotControllerConnsLocked()
+		}
+		mu.RUnlock()
 
 		encodedData, err := json.Marshal(data)
 		if err != nil {
 			return err
 		}
 
-		if routeController != nil {
-			if err := routeController.WriteMessagesAsync(websocket.TextMessage, [][]byte{encodedData}); err == nil {
-				if requestId != "" && bodySize == 0 {
-					mu.Lock()
-					delete(binaryRoutes, requestId)
-					mu.Unlock()
-				}
+		if route != nil {
+			err := route.Controller.WriteMessagesAsync(websocket.TextMessage, [][]byte{encodedData})
+			if bodySize == 0 {
+				mu.Lock()
+				binaryRoutes.removeLocked(requestId, route)
+				mu.Unlock()
+			}
+			if err == nil {
 				return nil
 			}
+			controllerList = snapshotControllerConns()
 		}
 
 		for _, controllerConn := range controllerList {
 			writeTextMessageAsync(controllerConn, encodedData)
-		}
-		if requestId != "" && bodySize == 0 {
-			mu.Lock()
-			delete(binaryRoutes, requestId)
-			mu.Unlock()
 		}
 		return nil
 
@@ -1268,23 +1231,20 @@ func handleMessage(conn *SafeConn, data Message) error {
 			return nil
 		}
 
-		var routeController *SafeConn
 		mu.RLock()
-		if route, exists := binaryRoutes[requestID]; exists && route.Controller != nil {
-			routeController = route.Controller
-		}
+		route := binaryRoutes.byRequest[requestID]
 		mu.RUnlock()
-		if routeController != nil {
+		if route != nil {
 			encodedData, err := json.Marshal(data)
 			if err != nil {
 				return err
 			}
-			writeTextMessageAsync(routeController, encodedData)
-		}
-		if data.Type == "debug-tunnel/close" {
-			mu.Lock()
-			delete(binaryRoutes, requestID)
-			mu.Unlock()
+			writeTextMessageAsync(route.Controller, encodedData)
+			if data.Type == "debug-tunnel/close" {
+				mu.Lock()
+				binaryRoutes.removeLocked(requestID, route)
+				mu.Unlock()
+			}
 		}
 		return nil
 
@@ -1326,9 +1286,6 @@ func handleMessage(conn *SafeConn, data Message) error {
 			mu.Unlock()
 			return nil
 		}
-		if replaced != nil && replaced != conn {
-			abortInternalHTTPBinRequestsForDevice(replaced, "device reconnected")
-		}
 		if conn.deviceSession == 0 {
 			lastDeviceSession++
 			conn.deviceSession = lastDeviceSession
@@ -1337,7 +1294,7 @@ func handleMessage(conn *SafeConn, data Message) error {
 		deviceLinks[udid] = conn
 		deviceLinksMap[conn] = udid
 		deviceTable[udid] = data.Body
-		deviceLife[udid] = getDeviceLifeLimit()
+		noteDeviceActivity(conn)
 		if subs, ok := logSubscriptions[udid]; ok && len(subs) > 0 {
 			needsLogSubscribe = true
 		}
@@ -1347,6 +1304,7 @@ func handleMessage(conn *SafeConn, data Message) error {
 		mu.Unlock()
 
 		if replaced != nil && replaced != conn {
+			abortInternalHTTPBinRequestsForDevice(replaced, "device reconnected")
 			_ = replaced.Close()
 		}
 
@@ -1454,16 +1412,16 @@ func handleBinaryMessage(conn *SafeConn, payload []byte) {
 	}
 
 	var (
-		deviceTargets   []*SafeConn
-		controllerList  []*SafeConn
-		routeController *SafeConn
-		shouldDelete    bool
+		deviceTargets  []*SafeConn
+		controllerList []*SafeConn
+		route          *BinaryRoute
 	)
 
 	mu.RLock()
 	if controllers[conn] {
-		route := binaryRoutes[reqID]
+		route := binaryRoutes.byRequest[reqID]
 		if route != nil {
+			route.touch()
 			for _, udid := range route.Devices {
 				if deviceConn, exists := deviceLinks[udid]; exists {
 					deviceTargets = append(deviceTargets, deviceConn)
@@ -1479,29 +1437,26 @@ func handleBinaryMessage(conn *SafeConn, payload []byte) {
 	}
 
 	if _, exists := deviceLinksMap[conn]; exists {
-		if route, exists := binaryRoutes[reqID]; exists && route.Controller != nil {
-			routeController = route.Controller
+		route = binaryRoutes.byRequest[reqID]
+		if route != nil {
+			route.touch()
 		} else {
 			controllerList = snapshotControllerConnsLocked()
-		}
-		if total > 0 && seq+1 >= total {
-			shouldDelete = true
 		}
 	}
 	mu.RUnlock()
 
-	if routeController != nil {
-		sendBinaryMessageAsync(routeController, payload)
+	if route != nil {
+		sendBinaryMessageAsync(route.Controller, payload)
+		if total > 0 && seq+1 >= total {
+			mu.Lock()
+			binaryRoutes.removeLocked(reqID, route)
+			mu.Unlock()
+		}
 	} else {
 		for _, controllerConn := range controllerList {
 			sendBinaryMessageAsync(controllerConn, payload)
 		}
-	}
-
-	if shouldDelete {
-		mu.Lock()
-		delete(binaryRoutes, reqID)
-		mu.Unlock()
 	}
 }
 
@@ -1532,22 +1487,19 @@ func handleDisconnection(conn *SafeConn) {
 		disconnectedUDID               string
 	)
 
+	if conn.conn != nil && (debugLogsEnabled || wsDebugLogsEnabled) {
+		wsDebugf("Connection closed: %s", conn.RemoteAddr())
+	}
 	mu.Lock()
-	wsDebugf("Connection closed: %s", conn.RemoteAddr())
 
 	if _, isController := controllers[conn]; isController {
-		wsDebugf("Controller %s disconnected", conn.RemoteAddr())
 		emptied := removeLogSubscriberFromAllLocked(conn)
 		for _, udid := range emptied {
 			if deviceConn, exists := deviceLinks[udid]; exists {
 				unsubscribeTargets = append(unsubscribeTargets, deviceConn)
 			}
 		}
-		for id, route := range binaryRoutes {
-			if route != nil && route.Controller == conn {
-				delete(binaryRoutes, id)
-			}
-		}
+		binaryRoutes.removeControllerLocked(conn)
 		for owner, udids := range hardwareKeyboardOwners[conn] {
 			for udid := range udids {
 				if deviceConn, exists := deviceLinks[udid]; exists {
@@ -1562,6 +1514,9 @@ func handleDisconnection(conn *SafeConn) {
 		delete(controllers, conn)
 		mu.Unlock()
 
+		if conn.conn != nil && (debugLogsEnabled || wsDebugLogsEnabled) {
+			wsDebugf("Controller %s disconnected", conn.RemoteAddr())
+		}
 		if len(unsubscribeTargets) > 0 {
 			unsubscribePayload, err := json.Marshal(Message{Type: "system/log/unsubscribe"})
 			if err != nil {
@@ -1585,19 +1540,18 @@ func handleDisconnection(conn *SafeConn) {
 	}
 
 	if udid, exists := deviceLinksMap[conn]; exists {
-		wsDebugf("Device %s disconnected", udid)
 		disconnectedUDID = udid
 
 		delete(deviceLinksMap, conn)
 
 		if currentConn, ok := deviceLinks[udid]; ok && currentConn != conn {
 			mu.Unlock()
+			abortInternalHTTPBinRequestsForDevice(conn, "device reconnected")
 			return
 		}
 
 		delete(deviceTable, udid)
 		delete(deviceLinks, udid)
-		delete(deviceLife, udid)
 		delete(logSubscriptions, udid)
 		for controllerConn, owners := range hardwareKeyboardOwners {
 			for owner, udids := range owners {
@@ -1610,16 +1564,7 @@ func handleDisconnection(conn *SafeConn) {
 				delete(hardwareKeyboardOwners, controllerConn)
 			}
 		}
-		for id, route := range binaryRoutes {
-			if route != nil {
-				for _, deviceID := range route.Devices {
-					if deviceID == udid {
-						delete(binaryRoutes, id)
-						break
-					}
-				}
-			}
-		}
+		binaryRoutes.removeDeviceLocked(udid)
 
 		if len(controllers) > 0 {
 			disconnectUDID = udid
@@ -1629,6 +1574,7 @@ func handleDisconnection(conn *SafeConn) {
 	mu.Unlock()
 
 	if disconnectedUDID != "" {
+		wsDebugf("Device %s disconnected", disconnectedUDID)
 		clearPendingScriptStart(disconnectedUDID)
 		abortInternalHTTPBinRequestsForDevice(conn, "device disconnected")
 	}
@@ -1715,40 +1661,29 @@ func stopStateRefreshTimer() {
 
 // sendStateRequestToAllDevices sends app/state requests to all connected devices
 func sendStateRequestToAllDevices() {
-	var (
-		controllerCount int
-		deviceTargets   []deviceTarget
-	)
 	mu.RLock()
-	controllerCount = len(controllers)
-	deviceTargets = make([]deviceTarget, 0, len(deviceLinks))
-	for udid, deviceConn := range deviceLinks {
-		deviceTargets = append(deviceTargets, deviceTarget{
-			udid: udid,
-			conn: deviceConn,
-		})
-	}
-	mu.RUnlock()
-
-	deviceCount := len(deviceTargets)
-	if deviceCount == 0 {
+	if len(deviceLinks) == 0 {
+		mu.RUnlock()
 		return
 	}
 
-	if controllerCount == 0 {
+	if len(controllers) == 0 {
 		now := time.Now()
-		lastUnix := atomic.LoadInt64(&lastStateRefreshWithoutControllersUnix)
-		if lastUnix > 0 {
-			lastTime := time.Unix(lastUnix, 0)
-			if now.Sub(lastTime) < stateRefreshIdleInterval {
-				return
-			}
+		lastUnix := lastStateRefreshWithoutControllersUnix.Load()
+		if (lastUnix > 0 && now.Sub(time.Unix(lastUnix, 0)) < stateRefreshIdleInterval) ||
+			!lastStateRefreshWithoutControllersUnix.CompareAndSwap(lastUnix, now.Unix()) {
+			mu.RUnlock()
+			return
 		}
-		atomic.StoreInt64(&lastStateRefreshWithoutControllersUnix, now.Unix())
 	} else {
 		// Reset idle throttle when controllers are online.
-		atomic.StoreInt64(&lastStateRefreshWithoutControllersUnix, 0)
+		lastStateRefreshWithoutControllersUnix.Store(0)
 	}
+	deviceConns := make([]*SafeConn, 0, len(deviceLinks))
+	for _, conn := range deviceLinks {
+		deviceConns = append(deviceConns, conn)
+	}
+	mu.RUnlock()
 
 	stateMsg := Message{
 		Type: "app/state",
@@ -1760,22 +1695,31 @@ func sendStateRequestToAllDevices() {
 		return
 	}
 
-	for _, target := range deviceTargets {
-		writeTextMessageAsync(target.conn, statePayload)
+	for _, conn := range deviceConns {
+		writeTextMessageAsync(conn, statePayload)
 	}
 }
 
 // sendPingToAllDevices sends WebSocket PING to all connected devices
 func sendPingToAllDevices() {
-	checkAndUpdateDeviceLife()
-
+	round := devicePingRound.Add(1)
+	lifeLimit := int64(getDeviceLifeLimit())
 	deviceTargets := snapshotAllDeviceTargets()
-	deviceCount := len(deviceTargets)
-	if deviceCount == 0 {
-		return
-	}
-
 	for _, target := range deviceTargets {
+		if target.conn == nil {
+			continue
+		}
+		if round-target.conn.lastSeenPingRound.Load() > lifeLimit {
+			go func() {
+				if round-target.conn.lastSeenPingRound.Load() <= lifeLimit {
+					return
+				}
+				wsDebugf("Disconnecting device %s due to life exhaustion", target.udid)
+				_ = target.conn.Close()
+				handleDisconnection(target.conn)
+			}()
+			continue
+		}
 		_ = target.conn.WriteMessagesAsync(websocket.PingMessage, [][]byte{nil})
 	}
 }

@@ -64,6 +64,7 @@ func (token *TransferToken) openDownload() (*os.File, error) {
 }
 
 func (token *TransferToken) receiveUpload(ctx context.Context, source io.Reader, size int64) (int64, os.FileInfo, error) {
+	defer invalidateManagedDirectorySnapshots()
 	if token.mcpLinks == nil {
 		return replaceUploadedFile(ctx, token.FilePath, source, size)
 	}

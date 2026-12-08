@@ -264,6 +264,58 @@ func TestDownloadAssetWithFallbackAfterChecksumFailure(t *testing.T) {
 	}
 }
 
+func TestDownloadFileRejectsChecksumBeforePublishing(t *testing.T) {
+	payload := bytes.Repeat([]byte("invalid release payload"), 1<<15)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write(payload)
+	}))
+	defer server.Close()
+	u := &UpdaterService{httpClient: server.Client()}
+	target := filepath.Join(t.TempDir(), "pkg.zip")
+	expected := sha256.Sum256([]byte("expected payload"))
+	if err := u.downloadFile(t.Context(), server.URL, target, hex.EncodeToString(expected[:]), nil); err == nil || !strings.Contains(err.Error(), "checksum mismatch") {
+		t.Fatalf("unexpected checksum error: %v", err)
+	}
+	for _, path := range []string{target, target + ".part"} {
+		if _, err := os.Stat(path); !os.IsNotExist(err) {
+			t.Fatalf("checksum failure left %s: %v", path, err)
+		}
+	}
+}
+
+func TestDownloadAssetVerifiesCachedFileBeforeReuse(t *testing.T) {
+	payload := bytes.Repeat([]byte("release payload"), 1<<15)
+	expected := sha256.Sum256(payload)
+	requests := make(chan struct{}, 2)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests <- struct{}{}
+		_, _ = w.Write(payload)
+	}))
+	defer server.Close()
+	u := &UpdaterService{httpClient: server.Client(), state: UpdaterState{Stage: updateStageDownloading}}
+	target := filepath.Join(t.TempDir(), "pkg.zip")
+	asset := UpdateAsset{Name: "pkg.zip", URL: server.URL, SHA256: " " + strings.ToUpper(hex.EncodeToString(expected[:])) + " "}
+	if err := os.WriteFile(target, payload, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := u.downloadAssetWithFallback(t.Context(), asset, target); err != nil {
+		t.Fatal(err)
+	}
+	if len(requests) != 0 || u.state.DownloadedBytes != int64(len(payload)) {
+		t.Fatalf("verified cache was not reused: %d network calls, %d bytes", len(requests), u.state.DownloadedBytes)
+	}
+	if err := os.WriteFile(target, []byte("corrupted cache"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := u.downloadAssetWithFallback(t.Context(), asset, target); err != nil {
+		t.Fatal(err)
+	}
+	got, err := os.ReadFile(target)
+	if err != nil || !bytes.Equal(got, payload) || len(requests) != 1 {
+		t.Fatalf("corrupted cache was not replaced: %d network calls, %d bytes read, error %v", len(requests), len(got), err)
+	}
+}
+
 func TestDownloadAssetWithFallbackReturnsAggregateError(t *testing.T) {
 	mux := http.NewServeMux()
 	server := httptest.NewServer(mux)

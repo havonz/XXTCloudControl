@@ -183,12 +183,6 @@ type HTTPProxyRequestBin struct {
 	TimeoutMs int                    `json:"timeoutMs,omitempty"`
 }
 
-// BinaryRoute tracks binary http forwarding routes
-type BinaryRoute struct {
-	Controller *SafeConn
-	Devices    []string
-}
-
 // ServerFileItem represents a file or directory in the server file browser
 type ServerFileItem struct {
 	Name      string `json:"name"`
@@ -257,9 +251,7 @@ var (
 	deviceLinksMap         = make(map[*SafeConn]string)
 	lastDeviceSession      uint64
 	controllers            = make(map[*SafeConn]bool)
-	deviceLife             = make(map[string]int)
 	logSubscriptions       = make(map[string]map[*SafeConn]bool)
-	binaryRoutes           = make(map[string]*BinaryRoute)
 	hardwareKeyboardOwners = make(map[*SafeConn]map[string]map[string]bool)
 
 	// Mutex for device state

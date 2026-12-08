@@ -1,4 +1,4 @@
-import { Component, Show, createEffect, createSignal, onCleanup } from 'solid-js';
+import { Component, Index, Show, createEffect, createMemo, createSignal, onCleanup } from 'solid-js';
 import { Device } from '../services/AuthService';
 import { WebSocketService } from '../services/WebSocketService';
 import { IconXmark } from '../icons';
@@ -14,84 +14,117 @@ interface LogStreamModalProps {
 
 const MAX_LOG_LENGTH = 8 * 1024 * 1024;
 const TRIM_TARGET_LENGTH = 4 * 1024 * 1024;
+const MAX_LOG_LINES = 50_000;
+const TRIM_TARGET_LINES = 30_000;
+const COMPACT_HEAD_THRESHOLD = 4096;
+const LOG_LINE_HEIGHT = 18;
+const LOG_OVERSCAN = 20;
+const FALLBACK_VIEWPORT_HEIGHT = LOG_LINE_HEIGHT * 40;
 
 const LogStreamModal: Component<LogStreamModalProps> = (props) => {
   const { t } = useI18n();
   const [paused, setPaused] = createSignal(false);
   const [autoScroll, setAutoScroll] = createSignal(true);
   const [statusKey, setStatusKey] = createSignal('log.status_not_connected');
-  let logAreaRef: HTMLTextAreaElement | undefined;
-  let logChunks: string[] = [];
+  const [lineCount, setLineCount] = createSignal(0);
+  const [logRevision, setLogRevision] = createSignal(0);
+  const [scrollTop, setScrollTop] = createSignal(0);
+  const [viewportHeight, setViewportHeight] = createSignal(0);
+
+  let logViewportRef: HTMLDivElement | undefined;
+  let viewportResizeObserver: ResizeObserver | null = null;
+  let logLines: string[] = [];
+  let lineHead = 0;
   let totalLogLength = 0;
   let pendingLogBuffer = '';
   let flushFrameId: number | null = null;
+  let scrollFrameId: number | null = null;
 
-  const scrollToBottom = () => {
-    if (!logAreaRef) {
-      return;
-    }
+  const activeLineCount = () => logLines.length - lineHead;
 
-    logAreaRef.scrollTop = logAreaRef.scrollHeight;
+  const syncScrollTopImmediate = (nextTop: number) => {
+    setScrollTop(Math.max(0, nextTop));
   };
 
-  const syncLogArea = () => {
-    if (!logAreaRef) {
+  const scrollToBottom = () => {
+    if (!logViewportRef) {
       return;
     }
 
-    logAreaRef.value = logChunks.join('');
-    if (autoScroll()) {
-      scrollToBottom();
-    }
+    const totalHeight = activeLineCount() * LOG_LINE_HEIGHT;
+    const targetTop = Math.max(0, totalHeight - (logViewportRef.clientHeight || 0));
+    logViewportRef.scrollTop = targetTop;
+    syncScrollTopImmediate(targetTop);
   };
 
   const cancelScheduledFlush = () => {
-    if (flushFrameId === null) {
-      return;
+    if (flushFrameId !== null) {
+      cancelAnimationFrame(flushFrameId);
+      flushFrameId = null;
     }
+    if (scrollFrameId !== null) {
+      cancelAnimationFrame(scrollFrameId);
+      scrollFrameId = null;
+    }
+  };
 
-    cancelAnimationFrame(flushFrameId);
-    flushFrameId = null;
+  const detachViewportObserver = () => {
+    viewportResizeObserver?.disconnect();
+    viewportResizeObserver = null;
   };
 
   const resetLogState = () => {
     cancelScheduledFlush();
-    logChunks = [];
+    logLines = [];
+    lineHead = 0;
     totalLogLength = 0;
     pendingLogBuffer = '';
-    if (logAreaRef) {
-      logAreaRef.value = '';
+    setLineCount(0);
+    setLogRevision(v => v + 1);
+    if (logViewportRef) {
+      logViewportRef.scrollTop = 0;
     }
-  };
-
-  const trimChunkToTarget = (chunk: string, keepLength: number) => {
-    if (chunk.length <= keepLength) {
-      return chunk;
-    }
-
-    const start = Math.max(0, chunk.length - keepLength);
-    const nextLine = chunk.indexOf('\n', start);
-    return chunk.slice(nextLine !== -1 && nextLine + 1 < chunk.length ? nextLine + 1 : start);
+    setScrollTop(0);
   };
 
   const trimLogsIfNeeded = () => {
-    if (totalLogLength <= MAX_LOG_LENGTH) {
-      return false;
+    if (totalLogLength <= MAX_LOG_LENGTH && activeLineCount() <= MAX_LOG_LINES) {
+      return;
     }
 
-    while (logChunks.length > 0 && totalLogLength - logChunks[0].length >= TRIM_TARGET_LENGTH) {
-      totalLogLength -= logChunks[0].length;
-      logChunks.shift();
+    while (
+      lineHead < logLines.length &&
+      (totalLogLength > TRIM_TARGET_LENGTH || activeLineCount() > TRIM_TARGET_LINES)
+    ) {
+      totalLogLength -= logLines[lineHead].length + 1;
+      lineHead++;
     }
 
-    if (totalLogLength > TRIM_TARGET_LENGTH && logChunks.length > 0) {
-      const keepLength = TRIM_TARGET_LENGTH - (totalLogLength - logChunks[0].length);
-      const trimmedChunk = trimChunkToTarget(logChunks[0], Math.max(0, keepLength));
-      totalLogLength -= logChunks[0].length - trimmedChunk.length;
-      logChunks[0] = trimmedChunk;
+    if (lineHead >= COMPACT_HEAD_THRESHOLD || lineHead > (logLines.length >> 1)) {
+      logLines = logLines.slice(lineHead);
+      lineHead = 0;
     }
+  };
 
-    return true;
+  const pushChunkLines = (chunk: string) => {
+    let start = 0;
+    const len = chunk.length;
+    while (start < len) {
+      const nl = chunk.indexOf('\n', start);
+      if (nl === -1) {
+        const tail = chunk.slice(start);
+        if (tail.length > 0) {
+          logLines.push(tail);
+          totalLogLength += tail.length + 1;
+        }
+        break;
+      }
+      const lineEnd = nl > start && chunk.charCodeAt(nl - 1) === 13 ? nl - 1 : nl;
+      const line = chunk.slice(start, lineEnd);
+      logLines.push(line);
+      totalLogLength += line.length + 1;
+      start = nl + 1;
+    }
   };
 
   const flushPendingLogs = () => {
@@ -102,20 +135,13 @@ const LogStreamModal: Component<LogStreamModalProps> = (props) => {
 
     const nextChunk = pendingLogBuffer;
     pendingLogBuffer = '';
-    logChunks.push(nextChunk);
-    totalLogLength += nextChunk.length;
+    pushChunkLines(nextChunk);
+    trimLogsIfNeeded();
 
-    const trimmed = trimLogsIfNeeded();
-    if (!logAreaRef) {
-      return;
-    }
+    const count = activeLineCount();
+    setLineCount(count);
+    setLogRevision(v => v + 1);
 
-    if (trimmed) {
-      syncLogArea();
-      return;
-    }
-
-    logAreaRef.value += nextChunk;
     if (autoScroll()) {
       scrollToBottom();
     }
@@ -136,6 +162,41 @@ const LogStreamModal: Component<LogStreamModalProps> = (props) => {
 
     pendingLogBuffer += message;
     scheduleFlush();
+  };
+
+  const visibleRange = createMemo(() => {
+    const total = lineCount();
+    if (total === 0) {
+      return { start: 0, end: 0 };
+    }
+    const effectiveHeight = viewportHeight() > 0 ? viewportHeight() : FALLBACK_VIEWPORT_HEIGHT;
+    const currentTop = scrollTop();
+    const visibleRows = Math.ceil(effectiveHeight / LOG_LINE_HEIGHT);
+    const start = Math.max(0, Math.floor(currentTop / LOG_LINE_HEIGHT) - LOG_OVERSCAN);
+    const end = Math.min(total, start + visibleRows + LOG_OVERSCAN * 2);
+    return { start, end };
+  });
+
+  const visibleLines = createMemo(() => {
+    // Subscribe to logRevision so head-trimmed ring buffers refresh even when total lineCount stabilizes.
+    logRevision();
+    const { start, end } = visibleRange();
+    if (end <= start) {
+      return [] as string[];
+    }
+    return logLines.slice(lineHead + start, lineHead + end);
+  });
+
+  const handleViewportScroll = () => {
+    if (!logViewportRef || scrollFrameId !== null) {
+      return;
+    }
+    scrollFrameId = requestAnimationFrame(() => {
+      scrollFrameId = null;
+      if (logViewportRef) {
+        syncScrollTopImmediate(logViewportRef.scrollTop);
+      }
+    });
   };
 
   createEffect(() => {
@@ -159,16 +220,23 @@ const LogStreamModal: Component<LogStreamModalProps> = (props) => {
     onCleanup(() => {
       unsubscribe();
       cancelScheduledFlush();
+      detachViewportObserver();
       setStatusKey('log.status_disconnected');
     });
   });
 
   createEffect(() => {
-    if (!props.isOpen || !autoScroll() || !logAreaRef) {
+    if (!props.isOpen || !autoScroll() || !logViewportRef) {
       return;
     }
 
+    lineCount();
     scrollToBottom();
+  });
+
+  onCleanup(() => {
+    cancelScheduledFlush();
+    detachViewportObserver();
   });
 
   const handleTogglePause = () => {
@@ -177,6 +245,23 @@ const LogStreamModal: Component<LogStreamModalProps> = (props) => {
       setStatusKey(next ? 'log.status_paused' : 'log.status_connected');
       return next;
     });
+  };
+
+  const attachViewportRef = (el: HTMLDivElement) => {
+    detachViewportObserver();
+    logViewportRef = el;
+    setViewportHeight(el.clientHeight);
+    if (typeof ResizeObserver !== 'undefined') {
+      viewportResizeObserver = new ResizeObserver(() => {
+        if (logViewportRef) {
+          setViewportHeight(logViewportRef.clientHeight);
+        }
+      });
+      viewportResizeObserver.observe(el);
+    }
+    if (autoScroll()) {
+      scrollToBottom();
+    }
   };
 
   return (
@@ -210,15 +295,28 @@ const LogStreamModal: Component<LogStreamModalProps> = (props) => {
                 <span>{t('log.auto_scroll')}</span>
               </label>
             </div>
-            <textarea
-              ref={(el) => {
-                logAreaRef = el;
-                syncLogArea();
-              }}
+            <div
+              ref={attachViewportRef}
               class={styles.logArea}
-              readOnly
-              spellcheck={false}
-            />
+              role="log"
+              aria-live="off"
+              tabIndex={0}
+              onScroll={handleViewportScroll}
+            >
+              <div
+                class={styles.logCanvas}
+                style={{ height: `${lineCount() * LOG_LINE_HEIGHT}px` }}
+              >
+                <div
+                  class={styles.logWindow}
+                  style={{ transform: `translateY(${visibleRange().start * LOG_LINE_HEIGHT}px)` }}
+                >
+                  <Index each={visibleLines()}>
+                    {(line) => <div class={styles.logLine}>{line()}</div>}
+                  </Index>
+                </div>
+              </div>
+            </div>
           </div>
         </div>
       </div>

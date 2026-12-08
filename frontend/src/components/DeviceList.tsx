@@ -1,7 +1,7 @@
 import { copyClipboardText } from '../utils/clipboard';
 import RuntimeSettingsModal from './RuntimeSettingsModal';
 import type { RuntimeTarget } from './RuntimeSettingsForm';
-import { Component, createSignal, For, Accessor, Show, createEffect, createMemo, JSX, onMount, onCleanup, lazy, untrack } from 'solid-js';
+import { Component, batch, createRenderEffect, createSignal, For, Accessor, Show, createEffect, createMemo, JSX, onMount, onCleanup, lazy, untrack } from 'solid-js';
 import { AuthService, Device } from '../services/AuthService';
 import { WebSocketService } from '../services/WebSocketService';
 import { useDialog } from './DialogContext';
@@ -42,7 +42,7 @@ import {
 } from '../icons';
 import { Select, createListCollection } from '@ark-ui/solid';
 import { Portal } from 'solid-js/web';
-import { createStore, produce } from 'solid-js/store';
+import { createStore, produce, reconcile } from 'solid-js/store';
 import { useScriptConfigManager } from '../hooks/useScriptConfigManager';
 import ScriptConfigModal from './ScriptConfigModal';
 import { authFetch } from '../services/httpAuth';
@@ -100,6 +100,31 @@ interface DeviceDisplayInfo {
   paused: boolean;
 }
 
+function sameStringArray(prev: string[], next: string[]): boolean {
+  if (prev === next) return true;
+  if (prev.length !== next.length) return false;
+  for (let i = 0; i < prev.length; i++) {
+    if (prev[i] !== next[i]) return false;
+  }
+  return true;
+}
+
+function cloneDeviceForStore(device: Device): Device {
+  return {
+    ...device,
+    system: device.system
+      ? {
+          ...device.system,
+          messageParams: device.system.messageParams && typeof device.system.messageParams === 'object'
+            ? { ...device.system.messageParams }
+            : device.system.messageParams,
+        }
+      : device.system,
+    script: device.script ? { ...device.script } : device.script,
+    scriptStart: device.scriptStart ? { ...device.scriptStart } : device.scriptStart,
+  };
+}
+
 const DeviceList: Component<DeviceListProps> = (props) => {
   const dialog = useDialog();
   const toast = useToast();
@@ -111,6 +136,7 @@ const DeviceList: Component<DeviceListProps> = (props) => {
   
   // Column visibility state
   const [visibleColumns, setVisibleColumns] = createSignal<string[]>(['name', 'udid', 'ip', 'version', 'battery', 'running', 'message', 'log']);
+  const visibleColumnSet = createMemo(() => new Set(visibleColumns()));
   const [showColumnSettings, setShowColumnSettings] = createSignal(false);
 
   // Column widths state
@@ -146,6 +172,8 @@ const DeviceList: Component<DeviceListProps> = (props) => {
   let startX = 0;
   let startWidth = 0;
   let lastAppliedWidth = 0;
+  let pendingResizeWidth: number | null = null;
+  let resizeRafId: number | null = null;
 
   const [isMobile, setIsMobile] = createSignal(
     window.matchMedia('(max-width: 768px)').matches
@@ -153,12 +181,26 @@ const DeviceList: Component<DeviceListProps> = (props) => {
   let mobileMedia: MediaQueryList | null = null;
   let mobileMediaHandler: ((event?: MediaQueryListEvent) => void) | null = null;
 
+  const flushPendingColumnWidth = () => {
+    if (resizeRafId !== null) {
+      cancelAnimationFrame(resizeRafId);
+      resizeRafId = null;
+    }
+    if (resizingColumn && pendingResizeWidth !== null) {
+      const col = resizingColumn;
+      const width = pendingResizeWidth;
+      pendingResizeWidth = null;
+      setColumnWidths(prev => (prev[col] === width ? prev : { ...prev, [col]: width }));
+    }
+  };
+
   const handleResizeStart = (e: MouseEvent, colId: string) => {
     e.stopPropagation();
     resizingColumn = colId;
     startX = e.pageX;
     startWidth = columnWidths()[colId] || DEFAULT_WIDTHS[colId];
     lastAppliedWidth = startWidth;
+    pendingResizeWidth = null;
     
     document.addEventListener('mousemove', handleResizeMove);
     document.addEventListener('mouseup', handleResizeStop);
@@ -175,18 +217,20 @@ const DeviceList: Component<DeviceListProps> = (props) => {
       const newWidth = Math.max(50, startWidth + delta);
       if (newWidth === lastAppliedWidth) return;
       lastAppliedWidth = newWidth;
-      setColumnWidths(prev => ({
-        ...prev,
-        [resizingColumn!]: newWidth
-      }));
+      pendingResizeWidth = newWidth;
+      if (resizeRafId === null) {
+        resizeRafId = requestAnimationFrame(flushPendingColumnWidth);
+      }
     }
   };
 
   const handleResizeStop = () => {
+    flushPendingColumnWidth();
     if (resizingColumn) {
       saveWidths(columnWidths());
     }
     resizingColumn = null;
+    pendingResizeWidth = null;
     document.removeEventListener('mousemove', handleResizeMove);
     document.removeEventListener('mouseup', handleResizeStop);
     document.body.classList.remove('resizing');
@@ -263,14 +307,49 @@ const DeviceList: Component<DeviceListProps> = (props) => {
       messageParams: message.params,
     });
   };
-  const getDisplayMessage = (device: Device): string => {
-    const localMessage = localDeviceMessages[device.udid];
-    return localMessage
-      ? resolveLocalDeviceMessage(localMessage, t)
-      : resolveDeviceSystemMessage(device.system, t);
-  };
   const getDisplayLog = (device: Device): string => {
     return lastLogs[device.udid] ?? device.system?.log ?? '';
+  };
+
+  // Fine-grained per-UDID store prevents Solid <For> from tearing down entire rows on 50ms updates.
+  const [deviceStore, setDeviceStore] = createStore<Record<string, Device>>({});
+  const syncedDeviceRefs = new Map<string, Device>();
+  let latestDeviceByUdid = new Map<string, Device>();
+
+  createRenderEffect(() => {
+    const list = props.devices;
+    const nextMap = new Map<string, Device>();
+    batch(() => {
+      for (const device of list) {
+        nextMap.set(device.udid, device);
+        if (syncedDeviceRefs.get(device.udid) !== device) {
+          syncedDeviceRefs.set(device.udid, device);
+          const snapshot = cloneDeviceForStore(device);
+          if (deviceStore[device.udid]) {
+            setDeviceStore(device.udid, reconcile(snapshot));
+          } else {
+            setDeviceStore(device.udid, snapshot);
+          }
+        }
+      }
+      for (const udid of syncedDeviceRefs.keys()) {
+        if (!nextMap.has(udid)) {
+          syncedDeviceRefs.delete(udid);
+          setDeviceStore(udid, undefined as unknown as Device);
+        }
+      }
+    });
+    latestDeviceByUdid = nextMap;
+  });
+
+  const getDisplayMessageByUdid = (udid: string): string => {
+    const localMessage = localDeviceMessages[udid];
+    return localMessage
+      ? resolveLocalDeviceMessage(localMessage, t)
+      : resolveDeviceSystemMessage(deviceStore[udid]?.system, t);
+  };
+  const getDisplayLogByUdid = (udid: string): string => {
+    return lastLogs[udid] ?? deviceStore[udid]?.system?.log ?? '';
   };
   const formatLogPreview = (log: string, maxLen = 50): string => {
     if (!log) return t('device_list.no_log');
@@ -538,6 +617,7 @@ const DeviceList: Component<DeviceListProps> = (props) => {
   });
   
   onCleanup(() => {
+    handleResizeStop();
     document.removeEventListener('click', handleClickOutside);
     if (mobileMedia) {
       if (mobileMediaHandler) {
@@ -1055,6 +1135,12 @@ const DeviceList: Component<DeviceListProps> = (props) => {
     return sorted;
   });
 
+  const filteredDeviceUdids = createMemo(
+    () => filteredDevices().map(d => d.udid),
+    undefined,
+    { equals: sameStringArray },
+  );
+
   const selectedUdidSet = createMemo(() => {
     return new Set(props.selectedDevices().map(d => d.udid));
   });
@@ -1329,25 +1415,6 @@ const DeviceList: Component<DeviceListProps> = (props) => {
     return sortDirection() === 'asc' ? ' ↑' : ' ↓';
   };
 
-  const formatDeviceInfo = (device: Device): DeviceDisplayInfo => {
-    if (device.system) {
-      return {
-        name: device.system.name || t('device.unknown'),
-        version: device.system.version || t('device_list.unknown_version'),
-        battery: Math.round((device.system.battery || 0) * 100),
-        running: device.system.running || false,
-        paused: device.system.paused || false
-      };
-    }
-    return {
-      name: t('device.unknown'),
-      version: t('device_list.unknown_version'),
-      battery: 0,
-      running: false,
-      paused: false
-    };
-  };
-
   const getBatteryColor = (battery: number): string => {
     if (battery > 80) return 'var(--battery-5)';
     if (battery > 60) return 'var(--battery-4)';
@@ -1356,7 +1423,7 @@ const DeviceList: Component<DeviceListProps> = (props) => {
     return 'var(--battery-1)';
   };
 
-  const getRunningStatusClass = (info: DeviceDisplayInfo): string => {
+  const getRunningStatusClass = (info: Pick<DeviceDisplayInfo, 'running' | 'paused'>): string => {
     if (!info.running) {
       return styles.stopped;
     }
@@ -1366,7 +1433,7 @@ const DeviceList: Component<DeviceListProps> = (props) => {
     return styles.running;
   };
 
-  const getRunningStatusText = (info: DeviceDisplayInfo): string => {
+  const getRunningStatusText = (info: Pick<DeviceDisplayInfo, 'running' | 'paused'>): string => {
     if (!info.running) {
       return t('device.status_stopped');
     }
@@ -1963,7 +2030,7 @@ const DeviceList: Component<DeviceListProps> = (props) => {
                           <input 
                             type="checkbox" 
                             class="themed-checkbox"
-                            checked={visibleColumns().includes(col.id)}
+                            checked={visibleColumnSet().has(col.id)}
                             onChange={() => toggleColumn(col.id)}
                           />
                           <span>{col.label}</span>
@@ -2021,12 +2088,10 @@ const DeviceList: Component<DeviceListProps> = (props) => {
             <div 
               class={styles.deviceTable}
               style={{ 
-                'grid-template-columns': gridTemplateColumns()
+                '--device-grid-cols': gridTemplateColumns()
               }}
             >
-                <div class={styles.tableHeader} style={{ 
-                  'grid-template-columns': gridTemplateColumns()
-                }}>
+                <div class={styles.tableHeader}>
                   <div class={styles.headerCell}>
                     <div 
                       class={`${styles.selectAllCheckbox} ${getSelectAllIndicatorClass()}`}
@@ -2040,7 +2105,7 @@ const DeviceList: Component<DeviceListProps> = (props) => {
                     />
                   </div>
                   
-                  <Show when={visibleColumns().includes('name')}>
+                  <Show when={visibleColumnSet().has('name')}>
                     <div class={`${styles.headerCell} ${styles.sortableHeader}`} onClick={() => handleSort('name')}>
                       {t('device_list.column_name')}
                       <span class={styles.sortIndicator}>
@@ -2054,7 +2119,7 @@ const DeviceList: Component<DeviceListProps> = (props) => {
                     </div>
                   </Show>
                   
-                  <Show when={visibleColumns().includes('udid')}>
+                  <Show when={visibleColumnSet().has('udid')}>
                     <div class={`${styles.headerCell} ${styles.sortableHeader}`} onClick={() => handleSort('udid')}>
                       UDID
                       <span class={styles.sortIndicator}>
@@ -2068,7 +2133,7 @@ const DeviceList: Component<DeviceListProps> = (props) => {
                     </div>
                   </Show>
                   
-                  <Show when={visibleColumns().includes('ip')}>
+                  <Show when={visibleColumnSet().has('ip')}>
                     <div class={`${styles.headerCell} ${styles.sortableHeader}`} onClick={() => handleSort('ip')}>
                       {t('device_list.column_ip')}
                       <span class={styles.sortIndicator}>
@@ -2082,7 +2147,7 @@ const DeviceList: Component<DeviceListProps> = (props) => {
                     </div>
                   </Show>
                   
-                  <Show when={visibleColumns().includes('version')}>
+                  <Show when={visibleColumnSet().has('version')}>
                     <div class={`${styles.headerCell} ${styles.sortableHeader}`} onClick={() => handleSort('version')}>
                       {t('device_list.column_system')}
                       <span class={styles.sortIndicator}>
@@ -2096,7 +2161,7 @@ const DeviceList: Component<DeviceListProps> = (props) => {
                     </div>
                   </Show>
                   
-                  <Show when={visibleColumns().includes('battery')}>
+                  <Show when={visibleColumnSet().has('battery')}>
                     <div class={`${styles.headerCell} ${styles.sortableHeader}`} onClick={() => handleSort('battery')}>
                       {t('device_list.column_battery')}
                       <span class={styles.sortIndicator}>
@@ -2110,7 +2175,7 @@ const DeviceList: Component<DeviceListProps> = (props) => {
                     </div>
                   </Show>
                   
-                  <Show when={visibleColumns().includes('running')}>
+                  <Show when={visibleColumnSet().has('running')}>
                     <div class={`${styles.headerCell} ${styles.sortableHeader}`} onClick={() => handleSort('running')}>
                       {t('device_list.column_script')}
                       <span class={styles.sortIndicator}>
@@ -2124,7 +2189,7 @@ const DeviceList: Component<DeviceListProps> = (props) => {
                     </div>
                   </Show>
                   
-                  <Show when={visibleColumns().includes('message')}>
+                  <Show when={visibleColumnSet().has('message')}>
                     <div class={`${styles.headerCell} ${styles.sortableHeader}`} onClick={() => handleSort('message')}>
                       {t('device_list.column_message')}
                       <span class={styles.sortIndicator}>
@@ -2138,7 +2203,7 @@ const DeviceList: Component<DeviceListProps> = (props) => {
                     </div>
                   </Show>
                   
-                  <Show when={visibleColumns().includes('log')}>
+                  <Show when={visibleColumnSet().has('log')}>
                     <div class={`${styles.headerCell} ${styles.sortableHeader}`} onClick={() => handleSort('log')}>
                       {t('device_list.column_last_log')}
                       <span class={styles.sortIndicator}>
@@ -2154,21 +2219,28 @@ const DeviceList: Component<DeviceListProps> = (props) => {
                 </div>
                 
                 <div class={styles.tableBody}>
-                  <For each={filteredDevices()}>
-                    {(device) => {
-                      const info = formatDeviceInfo(device);
-                      const isSelected = createMemo(() => selectedUdidSet().has(device.udid));
-                      const displayMessage = createMemo(() => getDisplayMessage(device));
-                      const displayLog = createMemo(() => getDisplayLog(device));
+                  <For each={filteredDeviceUdids()}>
+                    {(udid) => {
+                      const isSelected = createMemo(() => selectedUdidSet().has(udid));
+                      const displayMessage = createMemo(() => getDisplayMessageByUdid(udid));
+                      const displayLog = createMemo(() => getDisplayLogByUdid(udid));
+                      const batteryPercent = createMemo(() => Math.round((deviceStore[udid]?.system?.battery || 0) * 100));
+                      const runningState = createMemo(() => ({
+                        running: Boolean(deviceStore[udid]?.system?.running),
+                        paused: Boolean(deviceStore[udid]?.system?.paused),
+                      }));
                     
                       return (
                         <div 
                           class={`${styles.tableRow} ${isSelected() ? styles.selected : ''}`}
-                          style={{ 
-                            'grid-template-columns': gridTemplateColumns()
+                          onClick={(e) => {
+                            const raw = latestDeviceByUdid.get(udid);
+                            if (raw) handleDeviceToggle(raw, e);
                           }}
-                          onClick={(e) => handleDeviceToggle(device, e)}
-                          onContextMenu={(e) => handleDeviceContextMenu(e, device)}
+                          onContextMenu={(e) => {
+                            const raw = latestDeviceByUdid.get(udid);
+                            if (raw) handleDeviceContextMenu(e, raw);
+                          }}
                         >
                         <div class={styles.tableCell}>
                           <div 
@@ -2178,61 +2250,61 @@ const DeviceList: Component<DeviceListProps> = (props) => {
                           </div>
                         </div>
                         
-                        <Show when={visibleColumns().includes('name')}>
+                        <Show when={visibleColumnSet().has('name')}>
                           <div class={styles.tableCell}>
                             <div class={styles.deviceName}>
-                              {info.name}
+                              {deviceStore[udid]?.system?.name || t('device.unknown')}
                             </div>
                           </div>
                         </Show>
                         
-                        <Show when={visibleColumns().includes('udid')}>
+                        <Show when={visibleColumnSet().has('udid')}>
                           <div class={styles.tableCell}>
                             <div class={styles.deviceUdid}>
-                              {device.udid}
+                              {udid}
                             </div>
                           </div>
                         </Show>
                         
-                        <Show when={visibleColumns().includes('ip')}>
+                        <Show when={visibleColumnSet().has('ip')}>
                           <div class={styles.tableCell}>
                             <div class={styles.deviceIp}>
-                              {device.system?.ip || t('common.unknown')}
+                              {deviceStore[udid]?.system?.ip || t('common.unknown')}
                             </div>
                           </div>
                         </Show>
                         
-                        <Show when={visibleColumns().includes('version')}>
+                        <Show when={visibleColumnSet().has('version')}>
                           <div class={styles.tableCell}>
                             <div class={styles.deviceVersion}>
-                              {info.version}
+                              {deviceStore[udid]?.system?.version || t('device_list.unknown_version')}
                             </div>
                           </div>
                         </Show>
                         
-                        <Show when={visibleColumns().includes('battery')}>
+                        <Show when={visibleColumnSet().has('battery')}>
                           <div class={styles.tableCell}>
                             <div 
                               class={styles.batteryIndicator}
-                              style={{ color: getBatteryColor(info.battery) }}
+                              style={{ color: getBatteryColor(batteryPercent()) }}
                             >
-                              {info.battery}%
+                              {batteryPercent()}%
                             </div>
                           </div>
                         </Show>
                         
-                        <Show when={visibleColumns().includes('running')}>
+                        <Show when={visibleColumnSet().has('running')}>
                           <div class={styles.tableCell}>
                             <div 
-                              class={`${styles.runningStatus} ${getRunningStatusClass(info)}`}
-                              title={device.script?.select || t('device_list.no_script')}
+                              class={`${styles.runningStatus} ${getRunningStatusClass(runningState())}`}
+                              title={deviceStore[udid]?.script?.select || t('device_list.no_script')}
                             >
-                              {getRunningStatusText(info)}
+                              {getRunningStatusText(runningState())}
                             </div>
                           </div>
                         </Show>
                         
-                        <Show when={visibleColumns().includes('message')}>
+                        <Show when={visibleColumnSet().has('message')}>
                           <div class={styles.tableCell}>
                             <div 
                               class={styles.deviceMessage}
@@ -2243,7 +2315,7 @@ const DeviceList: Component<DeviceListProps> = (props) => {
                           </div>
                         </Show>
                         
-                        <Show when={visibleColumns().includes('log')}>
+                        <Show when={visibleColumnSet().has('log')}>
                           <div class={styles.tableCell}>
                             <div
                               class={styles.lastLog}
@@ -2263,26 +2335,39 @@ const DeviceList: Component<DeviceListProps> = (props) => {
 
           <Show when={isMobile()}>
             <div class={styles.deviceCardList}>
-              <For each={filteredDevices()}>
-                {(device) => {
-                  const info = formatDeviceInfo(device);
-                  const isSelected = createMemo(() => selectedUdidSet().has(device.udid));
-                  const displayMessage = createMemo(() => getDisplayMessage(device));
-                  const displayLog = createMemo(() => getDisplayLog(device));
+              <For each={filteredDeviceUdids()}>
+                {(udid) => {
+                  const isSelected = createMemo(() => selectedUdidSet().has(udid));
+                  const displayMessage = createMemo(() => getDisplayMessageByUdid(udid));
+                  const displayLog = createMemo(() => getDisplayLogByUdid(udid));
+                  const batteryPercent = createMemo(() => Math.round((deviceStore[udid]?.system?.battery || 0) * 100));
+                  const runningState = createMemo(() => ({
+                    running: Boolean(deviceStore[udid]?.system?.running),
+                    paused: Boolean(deviceStore[udid]?.system?.paused),
+                  }));
                   return (
                     <div 
                       class={styles.deviceCard}
                       classList={{ [styles.selected]: isSelected() }}
-                      onClick={(e) => handleDeviceToggle(device, e)}
-                      onContextMenu={(e) => handleDeviceContextMenu(e, device)}
-                      onTouchStart={() => handleDeviceTouchStart(device)}
+                      onClick={(e) => {
+                        const raw = latestDeviceByUdid.get(udid);
+                        if (raw) handleDeviceToggle(raw, e);
+                      }}
+                      onContextMenu={(e) => {
+                        const raw = latestDeviceByUdid.get(udid);
+                        if (raw) handleDeviceContextMenu(e, raw);
+                      }}
+                      onTouchStart={() => {
+                        const raw = latestDeviceByUdid.get(udid);
+                        if (raw) handleDeviceTouchStart(raw);
+                      }}
                       onTouchEnd={handleDeviceTouchEnd}
                       onTouchMove={handleDeviceTouchEnd}
                     >
                       <div class={styles.deviceCardHeader}>
                         <div class={styles.cardTitleSection}>
-                          <div class={styles.cardDeviceName}>{info.name}</div>
-                          <div class={styles.cardDeviceUdid}>{device.udid}</div>
+                          <div class={styles.cardDeviceName}>{deviceStore[udid]?.system?.name || t('device.unknown')}</div>
+                          <div class={styles.cardDeviceUdid}>{udid}</div>
                         </div>
                         <Show when={isSelected()}>
                           <div class={styles.cardSelectionIndicator}>
@@ -2292,12 +2377,12 @@ const DeviceList: Component<DeviceListProps> = (props) => {
                         <div class={styles.cardStatusSection}>
                           <div 
                             class={styles.cardBattery} 
-                            style={{ color: getBatteryColor(info.battery) }}
+                            style={{ color: getBatteryColor(batteryPercent()) }}
                           >
-                            {info.battery}%
+                            {batteryPercent()}%
                           </div>
-                          <div class={`${styles.cardRunningStatus} ${getRunningStatusClass(info)}`}>
-                            {getRunningStatusText(info)}
+                          <div class={`${styles.cardRunningStatus} ${getRunningStatusClass(runningState())}`}>
+                            {getRunningStatusText(runningState())}
                           </div>
                         </div>
                       </div>
@@ -2305,11 +2390,11 @@ const DeviceList: Component<DeviceListProps> = (props) => {
                       <div class={styles.cardDetailsGrid}>
                         <div class={styles.detailItem}>
                           <span class={styles.detailLabel}>{t('device_list.column_ip')}</span>
-                          <span class={styles.detailValue}>{device.system?.ip || t('common.unknown')}</span>
+                          <span class={styles.detailValue}>{deviceStore[udid]?.system?.ip || t('common.unknown')}</span>
                         </div>
                         <div class={styles.detailItem}>
                           <span class={styles.detailLabel}>{t('device_list.system_version')}</span>
-                          <span class={styles.detailValue}>{info.version}</span>
+                          <span class={styles.detailValue}>{deviceStore[udid]?.system?.version || t('device_list.unknown_version')}</span>
                         </div>
                       </div>
                       

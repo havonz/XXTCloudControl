@@ -52,6 +52,69 @@ func waitForWebSocketSignal(t *testing.T, signal <-chan struct{}) {
 	}
 }
 
+func TestTransferProgressCoalescingPreservesCompletionAndCommandOrder(t *testing.T) {
+	started, blocked := make(chan struct{}), make(chan struct{})
+	release := sync.OnceFunc(func() { close(blocked) })
+	t.Cleanup(release)
+	writes := make(chan recordedWebSocketWrite, 10)
+	panel := &SafeConn{writeMessageHook: func(kind int, payload []byte) error {
+		if string(payload) == "blocked" {
+			close(started)
+			<-blocked
+			return nil
+		}
+		writes <- recordedWebSocketWrite{messageType: kind, data: payload}
+		return nil
+	}}
+	t.Cleanup(func() { _ = panel.Close() })
+	device := &SafeConn{}
+	setupHTTPBinProxyTestState(t, panel, device)
+	ensureController(panel)
+	mu.Lock()
+	deviceLinksMap[device] = "device-http-bin"
+	mu.Unlock()
+	writeTextMessageAsync(panel, []byte("blocked"))
+	waitForWebSocketSignal(t, started)
+
+	for i := range 2 * websocketWriteQueueCapacity {
+		broadcastTransferProgress(TransferProgress{Token: "transfer-a", CurrentBytes: int64(i)})
+	}
+	broadcastTransferProgress(TransferProgress{Token: "transfer-b", CurrentBytes: 4})
+	sendMessageAsync(panel, Message{Type: "control/first"})
+	for _, completion := range []string{"transfer/fetch/complete", "transfer/send/complete"} {
+		if err := handleMessage(device, Message{Type: completion, Body: map[string]any{"success": true}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	broadcastTransferProgress(TransferProgress{Token: "transfer-a", CurrentBytes: 3000})
+	broadcastTransferProgress(TransferProgress{Token: "transfer-a", CurrentBytes: 4000})
+	sendMessageAsync(panel, Message{Type: "control/second"})
+	release()
+
+	for _, want := range []struct {
+		kind, token string
+		bytes       int64
+	}{
+		{"transfer/progress", "transfer-a", 2*websocketWriteQueueCapacity - 1},
+		{"transfer/progress", "transfer-b", 4},
+		{"control/first", "", 0},
+		{"transfer/fetch/complete", "", 0},
+		{"transfer/send/complete", "", 0},
+		{"transfer/progress", "transfer-a", 4000},
+		{"control/second", "", 0},
+	} {
+		write := receiveWebSocketWrite(t, writes)
+		var got struct {
+			Type string
+			Body TransferProgress
+		}
+		if err := json.Unmarshal(write.data, &got); err != nil || write.messageType != websocket.TextMessage ||
+			got.Type != want.kind || got.Body.Token != want.token || got.Body.CurrentBytes != want.bytes {
+			t.Fatalf("expected %+v, got %s (err=%v)", want, write.data, err)
+		}
+	}
+}
+
 func TestSlowWebSocketDoesNotBlockControlOrHeartbeat(t *testing.T) {
 	started := make(chan struct{})
 	blocked := make(chan struct{})
@@ -71,14 +134,9 @@ func TestSlowWebSocketDoesNotBlockControlOrHeartbeat(t *testing.T) {
 	setupHTTPBinProxyTestState(t, controller, healthy)
 	mu.Lock()
 	deviceLinks["slow-device"] = slow
-	previousLife := deviceLife
-	deviceLife = map[string]int{"slow-device": 10, "device-http-bin": 10}
+	noteDeviceActivity(slow)
+	noteDeviceActivity(healthy)
 	mu.Unlock()
-	t.Cleanup(func() {
-		mu.Lock()
-		deviceLife = previousLife
-		mu.Unlock()
-	})
 
 	writeTextMessageAsync(slow, []byte("blocked"))
 	select {
@@ -484,13 +542,12 @@ func TestWebSocketWriteTimeoutClosesTransport(t *testing.T) {
 func TestWebSocketQueueOverflowCleansUpRegisteredDevice(t *testing.T) {
 	setupHTTPBinProxyTestState(t, nil, nil)
 	mu.Lock()
-	previousTable, previousLife := deviceTable, deviceLife
+	previousTable := deviceTable
 	deviceTable = make(map[string]interface{})
-	deviceLife = make(map[string]int)
 	mu.Unlock()
 	t.Cleanup(func() {
 		mu.Lock()
-		deviceTable, deviceLife = previousTable, previousLife
+		deviceTable = previousTable
 		mu.Unlock()
 	})
 	handlerDone := make(chan struct{})
@@ -549,9 +606,8 @@ func TestWebSocketQueueOverflowCleansUpRegisteredDevice(t *testing.T) {
 	_, hasLink := deviceLinks[udid]
 	_, hasReverseLink := deviceLinksMap[conn]
 	_, hasState := deviceTable[udid]
-	_, hasLife := deviceLife[udid]
 	mu.RUnlock()
-	if hasLink || hasReverseLink || hasState || hasLife {
-		t.Fatalf("device state was retained: link=%t reverse=%t state=%t life=%t", hasLink, hasReverseLink, hasState, hasLife)
+	if hasLink || hasReverseLink || hasState {
+		t.Fatalf("device state was retained: link=%t reverse=%t state=%t", hasLink, hasReverseLink, hasState)
 	}
 }

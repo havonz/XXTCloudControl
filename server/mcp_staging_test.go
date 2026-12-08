@@ -46,7 +46,7 @@ func TestMCPStagedScriptKeepsContentsAndReusesDigests(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer os.RemoveAll(dir)
-	if len(source.fileMD5) != 2 {
+	if len(source.fileMD5) != 1 {
 		t.Fatalf("unexpected HTTP transfer files: %v", source.fileMD5)
 	}
 	for name, data := range contents {
@@ -64,15 +64,13 @@ func TestMCPStagedScriptKeepsContentsAndReusesDigests(t *testing.T) {
 	c, _ := gin.CreateTestContext(httptest.NewRecorder())
 	c.Request = httptest.NewRequest("POST", "/send", nil).WithContext(context.WithValue(t.Context(), mcpStageKey{}, source))
 	distribution := prepareScriptDistribution(c, scriptSendRequest{Name: "bundle"})
-	if distribution == nil || len(distribution.files) != 3 || len(distribution.largeFiles) != 2 {
+	if distribution == nil || len(distribution.files) != 3 || len(distribution.largeFiles) != 1 {
 		t.Fatal("script preparation changed the staged file set")
 	}
-	for _, name := range []string{"large.bin", "empty.bin"} {
-		want := md5.Sum(contents[name])
-		result := distribution.largeFileMD5[filepath.Join(source.path, name)]
-		if result.err != nil || result.hash != hex.EncodeToString(want[:]) {
-			t.Fatalf("%s digest did not describe the snapshot: %+v", name, result)
-		}
+	want := md5.Sum(contents["large.bin"])
+	result := distribution.largeFileMD5[filepath.Join(source.path, "large.bin")]
+	if result.err != nil || result.hash != hex.EncodeToString(want[:]) {
+		t.Fatalf("large.bin digest did not describe the snapshot: %+v", result)
 	}
 }
 
@@ -101,6 +99,87 @@ func TestMCPStagedFilePushReusesDigest(t *testing.T) {
 	want := md5.Sum(content)
 	if source == nil || source.path != staged.path || source.size != int64(len(content)) || source.md5 != hex.EncodeToString(want[:]) {
 		t.Fatalf("file push did not preserve the staged contents and digest: %+v", source)
+	}
+}
+
+func TestMCPAllOfflineDistributionSkipsStaging(t *testing.T) {
+	dataDir := setupTempTransferCleanupTest(t)
+	// 离线分发不依赖中转目录能否创建，测试用普通文件占据预期位置。
+	stageDir := filepath.Join(dataDir, ".mcp-staging")
+	if err := os.WriteFile(stageDir, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	bundle := filepath.Join(dataDir, "scripts", "bundle")
+	if err := os.MkdirAll(filepath.Join(bundle, "lua", "scripts"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	largeFile := bytes.Repeat([]byte("x"), scriptLargeFileThreshold)
+	for path, content := range map[string][]byte{
+		filepath.Join(bundle, "large.lua"):                   largeFile,
+		filepath.Join(bundle, "empty.lua"):                   nil,
+		filepath.Join(dataDir, "files", "large.bin"):         largeFile,
+		filepath.Join(bundle, "lua", "scripts", "main.json"): []byte(`{"Config":{}}`),
+	} {
+		if err := os.WriteFile(path, content, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ops := make(map[string]mcpOperation)
+	for _, op := range managementMCPOperations() {
+		ops[op.name] = op
+	}
+	ctx := context.WithValue(t.Context(), mcpContextKey{}, mcpRequestInfo{deviceBaseURL: "http://example.test", language: "en"})
+	ids := []any{"offline-mcp-first", "offline-mcp-second"}
+	for _, tool := range []string{"device_upload_script", "device_send_script_and_run"} {
+		result, err := ops[tool].run(ctx, toolArgs{"deviceIds": ids, "sourcePath": "bundle"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		response := result.(fields)
+		rows := response["results"].(fields)
+		if response["success"] != true || response["files_sent"] != float64(3) || len(rows) != 2 || rows[ids[0].(string)] != "offline" || rows[ids[1].(string)] != "offline" {
+			t.Fatalf("%s returned %+v", tool, result)
+		}
+	}
+	const targetPath = "res/large.bin"
+	const pendingID = "offline-mcp-reserved"
+	if err := beginDeviceFileTransfer(ids[1].(string), targetPath, pendingID, "upload", time.Now().Add(time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { finishDeviceFileTransfer(pendingID) })
+	result, err := ops["backend_push_file_to_devices"].run(ctx, toolArgs{
+		"deviceIds": ids, "root": "files", "sourcePath": "large.bin", "targetPath": targetPath,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	response := result.(fields)
+	rows := response["results"].([]any)
+	if response["success"] != true || len(rows) != 2 {
+		t.Fatalf("file distribution returned %+v", response)
+	}
+	for i, wantCode := range []string{"error.device.not_connected", "error.transfer.file_busy"} {
+		row := rows[i].(fields)
+		if row["deviceSN"] != ids[i] || row["errorCode"] != wantCode || row["error"] == "" || row["state"] != "failed" || row["success"] != false || row["token"] != nil {
+			t.Fatalf("unexpected offline device result: %+v", row)
+		}
+	}
+	transferTokensMu.Lock()
+	tokenCount := len(transferTokens)
+	transferTokensMu.Unlock()
+	if tokenCount != 0 {
+		t.Fatalf("offline dispatch created %d transfer tokens", tokenCount)
+	}
+	_, err = ops["device_upload_script"].run(ctx, toolArgs{"deviceIds": ids, "sourcePath": "missing.lua"})
+	if !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("offline dispatch did not validate the source: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(bundle, "lua", "scripts", "main.json"), []byte("{"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	result, err = ops["device_send_script_and_run"].run(ctx, toolArgs{"deviceIds": ids, "sourcePath": "bundle"})
+	if err == nil || result.(fields)["errorCode"] == nil {
+		t.Fatalf("offline dispatch did not validate main.json: %v, %v", result, err)
 	}
 }
 

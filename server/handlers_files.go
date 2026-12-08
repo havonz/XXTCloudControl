@@ -30,16 +30,23 @@ func isValidCategory(category string) bool {
 }
 
 func classifyEntry(parentPath string, entry os.DirEntry, includeMeta bool) (fileType string, size int64, modTime string, isSymlink bool) {
+	entryType := entry.Type()
+	if !includeMeta {
+		// os.ReadDir 已在文件系统未报告类型时查询元数据，零类型表示普通文件。
+		switch entryType {
+		case 0:
+			return "file", 0, "", false
+		case os.ModeDir:
+			return "dir", 0, "", false
+		}
+	}
+
 	fileType = "file"
 	entryPath := filepath.Join(parentPath, entry.Name())
-	entryType := entry.Type()
-
-	// DirEntry.Type() may be unknown on some filesystems, so use Lstat fallback.
-	if entryType&os.ModeSymlink != 0 {
-		isSymlink = true
-	} else if entryType == 0 {
-		if info, lstatErr := os.Lstat(entryPath); lstatErr == nil && info.Mode()&os.ModeSymlink != 0 {
-			isSymlink = true
+	isSymlink = entryType&os.ModeSymlink != 0
+	if entryType == 0 {
+		if info, err := os.Lstat(entryPath); err == nil {
+			isSymlink = info.Mode()&os.ModeSymlink != 0
 		}
 	}
 
@@ -262,7 +269,9 @@ func serverFilesUploadHandler(c *gin.Context) {
 		return
 	}
 
-	if err := os.MkdirAll(targetDir, 0755); err != nil {
+	err = os.MkdirAll(targetDir, 0755)
+	invalidateManagedDirectorySnapshots()
+	if err != nil {
 		jsonError(c, http.StatusInternalServerError, "failed to create directory")
 		return
 	}
@@ -326,7 +335,9 @@ func serverFilesUploadHandler(c *gin.Context) {
 		return
 	}
 
-	if _, _, err := replaceUploadedFile(c.Request.Context(), absTargetFile, file, header.Size); err != nil {
+	_, _, err = replaceUploadedFile(c.Request.Context(), absTargetFile, file, header.Size)
+	invalidateManagedDirectorySnapshots()
+	if err != nil {
 		jsonError(c, http.StatusInternalServerError, "failed to save file")
 		return
 	}
@@ -423,6 +434,7 @@ func deleteServerFile(category, subPath string) (int, error) {
 		return http.StatusInternalServerError, err
 	}
 
+	defer invalidateManagedDirectorySnapshots()
 	// Never recurse into symlink targets; remove the symlink itself only.
 	if info.Mode()&os.ModeSymlink != 0 {
 		err = os.Remove(targetPath)
@@ -528,7 +540,9 @@ func serverFilesCreateHandler(c *gin.Context) {
 		return
 	}
 
-	if err := os.MkdirAll(targetDir, 0755); err != nil {
+	err = os.MkdirAll(targetDir, 0755)
+	invalidateManagedDirectorySnapshots()
+	if err != nil {
 		jsonError(c, http.StatusInternalServerError, "failed to create parent directory")
 		return
 	}
@@ -557,13 +571,16 @@ func serverFilesCreateHandler(c *gin.Context) {
 	}
 
 	if req.Type == "dir" {
-		if err := os.MkdirAll(targetPath, 0755); err != nil {
+		err := os.MkdirAll(targetPath, 0755)
+		invalidateManagedDirectorySnapshots()
+		if err != nil {
 			jsonError(c, http.StatusInternalServerError, "failed to create directory")
 			return
 		}
 		debugLogf("📁 Created directory: %s/%s/%s", req.Category, req.Path, req.Name)
 	} else {
 		file, err := os.Create(targetPath)
+		invalidateManagedDirectorySnapshots()
 		if err != nil {
 			jsonError(c, http.StatusInternalServerError, "failed to create file")
 			return
@@ -628,6 +645,7 @@ func serverFilesRenameHandler(c *gin.Context) {
 		jsonError(c, http.StatusInternalServerError, "failed to rename")
 		return
 	}
+	invalidateManagedDirectorySnapshots()
 
 	debugLogf("📝 Renamed: %s/%s -> %s", req.Category, req.OldName, req.NewName)
 
@@ -722,7 +740,9 @@ func serverFilesSaveHandler(c *gin.Context) {
 		return
 	}
 
-	if err := os.WriteFile(targetPath, []byte(req.Content), 0644); err != nil {
+	err = os.WriteFile(targetPath, []byte(req.Content), 0644)
+	invalidateManagedDirectorySnapshots()
+	if err != nil {
 		jsonError(c, http.StatusInternalServerError, "failed to save file")
 		return
 	}
@@ -940,7 +960,9 @@ func resolveServerFilesBatchContext(c *gin.Context, action string) (serverFilesB
 		return serverFilesBatchContext{}, false
 	}
 
-	if err := os.MkdirAll(dstDir, 0755); err != nil {
+	err = os.MkdirAll(dstDir, 0755)
+	invalidateManagedDirectorySnapshots()
+	if err != nil {
 		jsonError(c, http.StatusInternalServerError, "failed to create destination directory")
 		return serverFilesBatchContext{}, false
 	}
@@ -1113,6 +1135,7 @@ func serverFilesBatchCopyHandler(c *gin.Context) {
 	}
 
 	successCount, failures := runServerFilesBatch(ctx, copyServerFilesBatchItem)
+	invalidateManagedDirectorySnapshots()
 
 	debugLogf("📋 Batch copy: %d/%d items copied from %s/%s to %s/%s", successCount, len(ctx.request.Items), ctx.srcCategory, ctx.request.SrcPath, ctx.dstCategory, ctx.request.DstPath)
 
@@ -1127,6 +1150,7 @@ func serverFilesBatchMoveHandler(c *gin.Context) {
 	}
 
 	successCount, failures := runServerFilesBatch(ctx, moveServerFilesBatchItem)
+	invalidateManagedDirectorySnapshots()
 
 	debugLogf("✂️ Batch move: %d/%d items moved from %s/%s to %s/%s", successCount, len(ctx.request.Items), ctx.srcCategory, ctx.request.SrcPath, ctx.dstCategory, ctx.request.DstPath)
 

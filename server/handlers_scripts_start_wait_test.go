@@ -2,10 +2,146 @@ package main
 
 import (
 	"bytes"
+	"fmt"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
+
+func TestLegacyScriptFetchIndexHandlesOutOfOrderDuplicateAndCanceledACKs(t *testing.T) {
+	const deviceID = "device-legacy-index"
+	previousTimeout := scriptStartWaitTimeout
+	scriptStartWaitTimeout = 0
+	t.Cleanup(func() {
+		clearScriptStartSession(deviceID)
+		scriptStartWaitTimeout = previousTimeout
+	})
+	requests := []pendingScriptFetchRequest{
+		{requestID: "first", targetPath: " duplicate.lua "},
+		{requestID: "second", targetPath: "duplicate.lua"},
+		{requestID: "third", targetPath: "replaced.lua"},
+		{requestID: "third", targetPath: "other.lua"},
+		{requestID: "fourth", targetPath: "wait.lua"},
+	}
+	if _, ok := createScriptStartSession(deviceID, nil, false, "", scriptStartPhaseWaitingTransfer, requests); !ok {
+		t.Fatal("could not create script start session")
+	}
+	if _, _, handled := completePendingScriptStartByTargetPath(deviceID, "replaced.lua", true, ""); handled {
+		t.Fatal("overwritten request ID left its old path indexed")
+	}
+	var completions sync.WaitGroup
+	completions.Go(func() {
+		if ready, _, handled := completePendingScriptStart(deviceID, "second", true, ""); !handled || ready != nil {
+			t.Errorf("out-of-order completion returned ready=%v handled=%t", ready, handled)
+		}
+	})
+	completions.Go(func() {
+		if ready, _, handled := completePendingScriptStartByTargetPath(deviceID, "other.lua", true, ""); !handled || ready != nil {
+			t.Errorf("legacy completion returned ready=%v handled=%t", ready, handled)
+		}
+	})
+	completions.Wait()
+	if _, _, handled := completePendingScriptStart(deviceID, "second", true, ""); handled {
+		t.Fatal("duplicate request-ID ACK was handled twice")
+	}
+	if ready, _, handled := completePendingScriptStartByTargetPath(deviceID, "duplicate.lua", true, ""); !handled || ready != nil {
+		t.Fatalf("legacy ACK did not complete the other request for the same path: ready=%v handled=%t", ready, handled)
+	}
+	if _, _, handled := completePendingScriptStartByTargetPath(deviceID, "duplicate.lua", true, ""); handled {
+		t.Fatal("duplicate path ACK was handled after both requests completed")
+	}
+	if result := cancelScriptStartSession(deviceID); !result.Canceled {
+		t.Fatalf("cancel failed: %+v", result)
+	}
+	if _, _, handled := completePendingScriptStartByTargetPath(deviceID, "wait.lua", true, ""); handled {
+		t.Fatal("legacy ACK resolved a canceled request")
+	}
+	if _, ok := createScriptStartSession(deviceID, nil, false, "", scriptStartPhaseWaitingTransfer, []pendingScriptFetchRequest{
+		{requestID: "fifth", targetPath: "new.lua"},
+	}); !ok {
+		t.Fatal("could not restart after cancellation")
+	}
+	if _, _, handled := completePendingScriptStartByTargetPath(deviceID, "wait.lua", true, ""); handled {
+		t.Fatal("legacy ACK resolved a request from the canceled session")
+	}
+	if ready, _, handled := completePendingScriptStartByTargetPath(deviceID, "new.lua", true, ""); !handled || ready == nil {
+		t.Fatalf("replacement session did not become ready: ready=%v handled=%t", ready, handled)
+	}
+	scriptStartSessions.Lock()
+	session := scriptStartSessions.entries[deviceID]
+	requestCount, pathCount := len(session.remainingFetchRequests), len(session.fetchRequestsByPath)
+	scriptStartSessions.Unlock()
+	if requestCount != 0 || pathCount != 0 {
+		t.Fatalf("completed session retained requests=%d paths=%d", requestCount, pathCount)
+	}
+}
+
+func BenchmarkLegacyScriptFetchLookup(b *testing.B) {
+	const deviceID = "benchmark-legacy-index"
+	requests := make([]pendingScriptFetchRequest, 1000)
+	for i := range requests {
+		requests[i] = pendingScriptFetchRequest{requestID: fmt.Sprint(i), targetPath: fmt.Sprintf("file-%d.lua", i)}
+	}
+	byID, byPath := buildScriptStartFetchIndexes(requests)
+	scriptStartSessions.Lock()
+	scriptStartSessions.entries[deviceID] = &scriptStartSession{remainingFetchRequests: byID, fetchRequestsByPath: byPath}
+	scriptStartSessions.Unlock()
+	b.Cleanup(func() { clearScriptStartSession(deviceID) })
+
+	const target = "already-completed.lua"
+	b.Run("scan_baseline", func(b *testing.B) {
+		for b.Loop() {
+			found := false
+			scriptStartSessions.Lock()
+			for _, path := range scriptStartSessions.entries[deviceID].remainingFetchRequests {
+				if path == target {
+					found = true
+					break
+				}
+			}
+			scriptStartSessions.Unlock()
+			if found {
+				b.Fatal("unexpected match")
+			}
+		}
+	})
+	b.Run("indexed", func(b *testing.B) {
+		for b.Loop() {
+			if _, _, handled := completePendingScriptStartByTargetPath(deviceID, target, true, ""); handled {
+				b.Fatal("unexpected match")
+			}
+		}
+	})
+
+	pending := requests[500]
+	pathRequests := byPath[pending.targetPath]
+	b.Run("scan_hit", func(b *testing.B) {
+		for b.Loop() {
+			scriptStartSessions.Lock()
+			for id, path := range byID {
+				if path == pending.targetPath {
+					delete(byID, id)
+					break
+				}
+			}
+			scriptStartSessions.Unlock()
+			scriptStartSessions.Lock()
+			byID[pending.requestID] = pending.targetPath
+			scriptStartSessions.Unlock()
+		}
+	})
+	b.Run("indexed_hit", func(b *testing.B) {
+		for b.Loop() {
+			if _, _, handled := completePendingScriptStartByTargetPath(deviceID, pending.targetPath, true, ""); !handled {
+				b.Fatal("missing pending request")
+			}
+			scriptStartSessions.Lock()
+			byID[pending.requestID], byPath[pending.targetPath] = pending.targetPath, pathRequests
+			scriptStartSessions.Unlock()
+		}
+	})
+}
 
 func resetScriptStartSessionsForTest() {
 	scriptStartSessions.Lock()

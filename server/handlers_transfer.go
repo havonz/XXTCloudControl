@@ -19,6 +19,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
+	"github.com/gorilla/websocket"
 )
 
 // TransferToken represents a temporary file transfer token
@@ -144,11 +145,6 @@ var (
 		entries map[string]*sharedTempRef
 	}{
 		entries: make(map[string]*sharedTempRef),
-	}
-	md5Cache = fileMD5Cache{
-		entries:  make(map[string]md5CacheEntry),
-		pending:  make(map[md5FileVersion]*pendingMD5),
-		hashFile: calculateFileMD5,
 	}
 )
 
@@ -872,7 +868,11 @@ func broadcastTransferProgress(progress TransferProgress) {
 	}
 
 	for _, conn := range controllerList {
-		writeTextMessageAsync(conn, data)
+		_ = conn.enqueueWrite(websocketWrite{
+			messageType: websocket.TextMessage,
+			payloads:    [][]byte{data},
+			progressKey: progress.Token,
+		})
 	}
 }
 

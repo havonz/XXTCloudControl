@@ -9,24 +9,29 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/gorilla/websocket"
+	"io"
 	"net/http"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 	"unicode/utf8"
 
 	"github.com/gin-gonic/gin"
+	"github.com/gorilla/websocket"
+	"golang.org/x/sync/semaphore"
 )
 
 const (
-	batchSnapshotConcurrency    = 3
 	batchSnapshotRequestTimeout = 20 * time.Second
 	internalHTTPBinChunkSize    = 64 * 1024
 
 	internalHTTPBinMaxBodySize = 32 * 1024 * 1024
+	batchSnapshotMaxWorkers    = 4
+	batchSnapshotMaxBytes      = 128 << 20
 )
 
 type snapshotSaveBatchRequest struct {
@@ -47,30 +52,109 @@ type snapshotSaveBatchResult struct {
 type internalHTTPBinResponse struct {
 	StatusCode int
 	Body       []byte
+	BodySize   int
 	Error      string
 }
 
+type internalHTTPBinChunk struct {
+	data []byte
+	size int
+	seen bool
+}
+
 type internalHTTPBinRequestState struct {
-	RequestID      string
-	DeviceUDID     string
-	Conn           *SafeConn
-	Done           chan struct{}
+	RequestID  string
+	DeviceUDID string
+	Conn       *SafeConn
+	Done       chan struct{}
+
+	mu             sync.Mutex
 	Result         internalHTTPBinResponse
+	ResponseFile   *os.File
 	MetaReceived   bool
 	BodySize       int
 	ExpectedChunks uint32
-	Chunks         [][]byte
+	Chunks         []internalHTTPBinChunk
 	ReceivedChunks int
 	ReceivedBytes  int
 	Completed      bool
 }
 
 var (
-	internalHTTPBinMu       sync.Mutex
-	internalHTTPBinRequests = make(map[string]*internalHTTPBinRequestState)
+	internalHTTPBinMu             sync.Mutex
+	internalHTTPBinRequests       = make(map[string]*internalHTTPBinRequestState)
+	internalHTTPBinRequestsByConn = make(map[*SafeConn]map[string]*internalHTTPBinRequestState)
 
 	captureDeviceScreenshot = requestDeviceScreenshotViaHTTPBin
+	batchSnapshotLimiter    = newSnapshotCaptureLimiter(batchSnapshotMaxWorkers, batchSnapshotMaxBytes)
 )
+
+type snapshotCaptureLimiter struct {
+	workers *semaphore.Weighted
+	bytes   *semaphore.Weighted
+	mu      sync.Mutex
+	devices map[string]*snapshotDeviceSlot
+}
+
+type snapshotDeviceSlot struct {
+	active chan struct{}
+	refs   int
+}
+
+func newSnapshotCaptureLimiter(maxWorkers, maxBytes int64) *snapshotCaptureLimiter {
+	return &snapshotCaptureLimiter{
+		workers: semaphore.NewWeighted(maxWorkers),
+		bytes:   semaphore.NewWeighted(maxBytes),
+		devices: make(map[string]*snapshotDeviceSlot),
+	}
+}
+
+func (l *snapshotCaptureLimiter) acquire(ctx context.Context, udid string, bytes int64) error {
+	// 同一设备的排队任务不能占用其它设备可用的全局预算。
+	l.mu.Lock()
+	slot := l.devices[udid]
+	if slot == nil {
+		slot = &snapshotDeviceSlot{active: make(chan struct{}, 1)}
+		l.devices[udid] = slot
+	}
+	slot.refs++
+	l.mu.Unlock()
+	select {
+	case slot.active <- struct{}{}:
+	case <-ctx.Done():
+		l.releaseDevice(udid, false)
+		return ctx.Err()
+	}
+	if err := l.workers.Acquire(ctx, 1); err != nil {
+		l.releaseDevice(udid, true)
+		return err
+	}
+	if err := l.bytes.Acquire(ctx, bytes); err != nil {
+		l.workers.Release(1)
+		l.releaseDevice(udid, true)
+		return err
+	}
+	return nil
+}
+
+func (l *snapshotCaptureLimiter) release(udid string, bytes int64) {
+	l.bytes.Release(bytes)
+	l.workers.Release(1)
+	l.releaseDevice(udid, true)
+}
+
+func (l *snapshotCaptureLimiter) releaseDevice(udid string, active bool) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	slot := l.devices[udid]
+	if active {
+		<-slot.active
+	}
+	slot.refs--
+	if slot.refs == 0 {
+		delete(l.devices, udid)
+	}
+}
 
 func snapshotSaveBatchHandler(c *gin.Context) {
 	var req snapshotSaveBatchRequest
@@ -91,18 +175,13 @@ func snapshotSaveBatchHandler(c *gin.Context) {
 	}
 
 	results := make([]snapshotSaveBatchResult, len(deviceIDs))
-	sem := make(chan struct{}, batchSnapshotConcurrency)
+	ctx := c.Request.Context()
 	var wg sync.WaitGroup
 
 	for index, udid := range deviceIDs {
-		wg.Add(1)
-		go func(i int, deviceID string) {
-			defer wg.Done()
-			sem <- struct{}{}
-			defer func() { <-sem }()
-
-			results[i] = saveSingleDeviceSnapshot(deviceID, time.Now(), requestLanguage)
-		}(index, udid)
+		wg.Go(func() {
+			results[index] = saveSingleDeviceSnapshot(ctx, udid, requestLanguage)
+		})
 	}
 
 	wg.Wait()
@@ -122,39 +201,25 @@ func snapshotSaveBatchHandler(c *gin.Context) {
 	})
 }
 
-func saveSingleDeviceSnapshot(udid string, now time.Time, requestLanguage string) snapshotSaveBatchResult {
+func saveSingleDeviceSnapshot(ctx context.Context, udid, requestLanguage string) snapshotSaveBatchResult {
+	if _, _, _, ok := resolveConnectedSnapshotTarget(udid); !ok {
+		return snapshotSaveBatchResult{UDID: udid, errorSpec: messageSpec{Code: "error.device.offline"}}
+	}
+
+	// 预留整个响应的上限，避免设备已经开始发送时再争抢预算。
+	if err := batchSnapshotLimiter.acquire(ctx, udid, internalHTTPBinMaxBodySize); err != nil {
+		return snapshotSaveBatchResult{UDID: udid, errorSpec: snapshotErrorSpec(err)}
+	}
+	defer batchSnapshotLimiter.release(udid, internalHTTPBinMaxBodySize)
 	conn, deviceName, deviceIP, ok := resolveConnectedSnapshotTarget(udid)
-	if !ok || conn == nil {
-		return snapshotSaveBatchResult{
-			UDID:      udid,
-			OK:        false,
-			errorSpec: messageSpec{Code: "error.device.offline"},
-		}
+	if !ok {
+		return snapshotSaveBatchResult{UDID: udid, errorSpec: messageSpec{Code: "error.device.offline"}}
 	}
-
-	data, err := captureDeviceScreenshot(udid, requestLanguage, batchSnapshotRequestTimeout)
+	path, err := captureAndSaveDeviceScreenshot(ctx, conn, udid, deviceName, deviceIP, requestLanguage)
 	if err != nil {
-		return snapshotSaveBatchResult{
-			UDID:      udid,
-			OK:        false,
-			errorSpec: snapshotErrorSpec(err),
-		}
+		return snapshotSaveBatchResult{UDID: udid, errorSpec: snapshotErrorSpec(err)}
 	}
-
-	path, err := persistDeviceScreenshot(deviceName, deviceIP, data, now)
-	if err != nil {
-		return snapshotSaveBatchResult{
-			UDID:      udid,
-			OK:        false,
-			errorSpec: snapshotErrorSpec(err),
-		}
-	}
-
-	return snapshotSaveBatchResult{
-		UDID: udid,
-		OK:   true,
-		Path: path,
-	}
+	return snapshotSaveBatchResult{UDID: udid, OK: true, Path: path}
 }
 
 func snapshotErrorSpec(err error) messageSpec {
@@ -194,51 +259,100 @@ func resolveConnectedSnapshotTarget(udid string) (*SafeConn, string, string, boo
 	return conn, deviceName, deviceIP, true
 }
 
-func persistDeviceScreenshot(deviceName, deviceIP string, data []byte, now time.Time) (string, error) {
-	if len(data) == 0 {
-		return "", errors.New("empty screenshot payload")
-	}
-
+func captureAndSaveDeviceScreenshot(ctx context.Context, conn *SafeConn, udid, deviceName, deviceIP, requestLanguage string) (string, error) {
+	fileName := buildSnapshotFilename(time.Now())
 	folderName := fmt.Sprintf("%s-%s",
 		sanitizeSnapshotPathSegment(deviceName, "device"),
 		sanitizeSnapshotPathSegment(deviceIP, "unknown"),
 	)
 	baseDir := filepath.Join(serverConfig.DataDir, "files", "snapshots", folderName)
-	if err := os.MkdirAll(baseDir, 0o755); err != nil {
-		return "", err
+	stagingDir := filepath.Join(serverConfig.DataDir, ".snapshot-staging")
+	// 暂存目录独立于托管目录，设备回复收齐前不会出现在文件列表中。
+	var tmpFile *os.File
+	err := os.MkdirAll(stagingDir, 0o700)
+	if err == nil {
+		tmpFile, err = os.CreateTemp(stagingDir, "snapshot-*")
 	}
-
-	fileName := buildSnapshotFilename(now)
-	finalPath := filepath.Join(baseDir, fileName)
-
-	// 先写临时文件再 rename，避免文件浏览器读到半写入内容。
-	tmpFile, err := os.CreateTemp(baseDir, ".snapshot-*")
+	managedTemp := err != nil
 	if err != nil {
-		return "", err
+		// DataDir 可能只读，而单独挂载的托管目录仍允许写入。
+		if err := os.MkdirAll(baseDir, 0o755); err != nil {
+			return "", err
+		}
+		tmpFile, err = os.CreateTemp(baseDir, ".snapshot-*")
+		if err != nil {
+			return "", err
+		}
+		defer invalidateManagedDirectorySnapshots()
 	}
 	tmpPath := tmpFile.Name()
+	defer os.Remove(tmpPath)
+	defer tmpFile.Close()
 
-	if _, err := tmpFile.Write(data); err != nil {
-		_ = tmpFile.Close()
-		_ = os.Remove(tmpPath)
+	requestCtx, cancel := context.WithTimeout(ctx, batchSnapshotRequestTimeout)
+	defer cancel()
+	if err := captureDeviceScreenshot(requestCtx, conn, udid, requestLanguage, tmpFile); err != nil {
+		return "", err
+	}
+	if err := ctx.Err(); err != nil {
 		return "", err
 	}
 	if err := tmpFile.Sync(); err != nil {
-		_ = tmpFile.Close()
-		_ = os.Remove(tmpPath)
 		return "", err
 	}
 	if err := tmpFile.Close(); err != nil {
-		_ = os.Remove(tmpPath)
 		return "", err
 	}
-	if err := os.Rename(tmpPath, finalPath); err != nil {
-		_ = os.Remove(tmpPath)
+	if !managedTemp {
+		if err := os.MkdirAll(baseDir, 0o755); err != nil {
+			return "", err
+		}
+	}
+	if err := publishDeviceScreenshot(ctx, tmpPath, filepath.Join(baseDir, fileName)); err != nil {
 		return "", err
+	}
+	if !managedTemp {
+		invalidateManagedDirectorySnapshots()
 	}
 
 	relativePath := filepath.ToSlash(filepath.Join("files", "snapshots", folderName, fileName))
 	return relativePath, nil
+}
+
+func publishDeviceScreenshot(ctx context.Context, src, dst string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	const windowsErrorNotSameDevice = syscall.Errno(17)
+	if err := os.Rename(src, dst); !errors.Is(err, syscall.EXDEV) && !(runtime.GOOS == "windows" && errors.Is(err, windowsErrorNotSameDevice)) {
+		return err
+	}
+
+	// 托管目录可能挂载在另一个卷上，此时仍须在目标卷内原子发布。
+	in, err := os.Open(src)
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+	out, err := os.CreateTemp(filepath.Dir(dst), ".snapshot-*")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(out.Name())
+	defer out.Close()
+	if _, err := io.Copy(out, in); err != nil {
+		return err
+	}
+	if err := out.Sync(); err != nil {
+		return err
+	}
+	if err := out.Close(); err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return os.Rename(out.Name(), dst)
 }
 
 func sanitizeSnapshotPathSegment(value string, fallback string) string {
@@ -286,44 +400,39 @@ func uniqueDeviceIDs(values []string) []string {
 	return out
 }
 
-func requestDeviceScreenshotViaHTTPBin(udid, requestLanguage string, timeout time.Duration) ([]byte, error) {
+func requestDeviceScreenshotViaHTTPBin(ctx context.Context, conn *SafeConn, udid, requestLanguage string, responseFile *os.File) error {
 	headers := map[string]string{}
 	if requestLanguage = strings.TrimSpace(requestLanguage); requestLanguage != "" {
 		headers["Accept-Language"] = requestLanguage
 	}
-	response, err := requestDeviceHTTPBin(udid, "GET", "/api/screen/snapshot", map[string]interface{}{
+	response, err := deviceHTTP(ctx, conn, udid, "GET", "/api/screen/snapshot", map[string]any{
 		"format": "png",
-	}, headers, timeout)
+	}, headers, nil, responseFile)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	if response.Error != "" {
-		return nil, errors.New(strings.TrimSpace(response.Error))
+		return errors.New(strings.TrimSpace(response.Error))
 	}
 	if response.StatusCode < 200 || response.StatusCode >= 300 {
-		return nil, errors.New(extractSnapshotFailureReason(response))
+		if response.BodySize > 0 {
+			response.Body = make([]byte, response.BodySize)
+			if _, err := responseFile.ReadAt(response.Body, 0); err != nil {
+				return err
+			}
+		}
+		return errors.New(extractSnapshotFailureReason(response))
 	}
-	if len(response.Body) == 0 {
-		return nil, errors.New("empty screenshot payload")
+	if response.BodySize == 0 {
+		return errors.New("empty screenshot payload")
 	}
-	return response.Body, nil
-}
-
-func requestDeviceHTTPBin(udid, method, path string, query map[string]interface{}, headers map[string]string, timeout time.Duration) (internalHTTPBinResponse, error) {
-	conn, _, _, ok := resolveConnectedSnapshotTarget(udid)
-	if !ok || conn == nil {
-		return internalHTTPBinResponse{}, errors.New("device is offline")
-	}
-
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
-	defer cancel()
-	return deviceHTTP(ctx, conn, udid, method, path, query, headers, nil)
+	return nil
 }
 
 // Internal IDs keep late replies private even after their request has been reclaimed.
 const internalIDPrefix = "cc4d4350"
 
-func deviceHTTP(ctx context.Context, conn *SafeConn, udid, method, path string, query map[string]any, headers map[string]string, body []byte) (internalHTTPBinResponse, error) {
+func deviceHTTP(ctx context.Context, conn *SafeConn, udid, method, path string, query map[string]any, headers map[string]string, body []byte, responseFile *os.File) (internalHTTPBinResponse, error) {
 	id, err := generateInternalHTTPBinRequestID()
 	if err != nil {
 		return internalHTTPBinResponse{}, err
@@ -359,18 +468,22 @@ func deviceHTTP(ctx context.Context, conn *SafeConn, udid, method, path string, 
 			frames = append(frames, frame)
 		}
 	}
-	return awaitDeviceReply(ctx, conn, udid, id, websocketWrite{messageType: websocket.BinaryMessage, firstIsText: true, payloads: frames})
+	return awaitDeviceReply(ctx, conn, udid, id, websocketWrite{messageType: websocket.BinaryMessage, firstIsText: true, payloads: frames}, responseFile)
 }
 
-func awaitDeviceReply(ctx context.Context, conn *SafeConn, udid, id string, write websocketWrite) (internalHTTPBinResponse, error) {
+func awaitDeviceReply(ctx context.Context, conn *SafeConn, udid, id string, write websocketWrite, responseFile *os.File) (internalHTTPBinResponse, error) {
+	if err := ctx.Err(); err != nil {
+		return internalHTTPBinResponse{}, err
+	}
 	mu.RLock()
 	if conn == nil || deviceLinks[udid] != conn {
 		mu.RUnlock()
 		return internalHTTPBinResponse{}, errors.New("device disconnected")
 	}
-	req := registerInternalHTTPBinRequest(id, udid, conn)
+	req := registerInternalHTTPBinRequest(id, udid, conn, responseFile)
 	mu.RUnlock()
-	defer cancelInternalHTTPBinRequest(id, "request canceled")
+	// 等待当前分片写入结束后调用方才能关闭并清理响应文件。
+	defer finalizeInternalHTTPBinRequest(req, internalHTTPBinResponse{Error: "request canceled"})
 	write.result = make(chan error, 1)
 	write.beforeWrite = func() error {
 		if e := ctx.Err(); e != nil {
@@ -412,43 +525,45 @@ func generateInternalHTTPBinRequestID() (string, error) {
 	return hex.EncodeToString(buf[:]), nil
 }
 
-func registerInternalHTTPBinRequest(requestID, deviceUDID string, conn *SafeConn) *internalHTTPBinRequestState {
-	internalHTTPBinMu.Lock()
-	defer internalHTTPBinMu.Unlock()
-
+func registerInternalHTTPBinRequest(requestID, deviceUDID string, conn *SafeConn, responseFile *os.File) *internalHTTPBinRequestState {
 	state := &internalHTTPBinRequestState{
-		RequestID:  requestID,
-		DeviceUDID: deviceUDID, Conn: conn,
-		Done: make(chan struct{}),
+		RequestID:    requestID,
+		DeviceUDID:   deviceUDID,
+		Conn:         conn,
+		Done:         make(chan struct{}),
+		ResponseFile: responseFile,
 	}
-	internalHTTPBinRequests[requestID] = state
-	return state
-}
-
-func cancelInternalHTTPBinRequest(requestID, reason string) {
 	internalHTTPBinMu.Lock()
-	defer internalHTTPBinMu.Unlock()
-
-	state, exists := internalHTTPBinRequests[requestID]
-	if !exists || state.Completed {
-		return
+	previous := internalHTTPBinRequests[requestID]
+	if previous != nil {
+		removeInternalHTTPBinRequestLocked(previous)
 	}
-	finalizeInternalHTTPBinRequestLocked(state, internalHTTPBinResponse{
-		Error: strings.TrimSpace(reason),
-	})
+	if internalHTTPBinRequestsByConn[conn] == nil {
+		internalHTTPBinRequestsByConn[conn] = make(map[string]*internalHTTPBinRequestState)
+	}
+	internalHTTPBinRequestsByConn[conn][requestID] = state
+	internalHTTPBinRequests[requestID] = state
+	internalHTTPBinMu.Unlock()
+	if previous != nil {
+		finalizeInternalHTTPBinRequest(previous, internalHTTPBinResponse{Error: "request replaced"})
+	}
+	return state
 }
 
 func abortInternalHTTPBinRequestsForDevice(conn *SafeConn, reason string) {
 	internalHTTPBinMu.Lock()
-	defer internalHTTPBinMu.Unlock()
-
-	for _, state := range internalHTTPBinRequests {
-		if state.Conn != conn || state.Completed {
-			continue
+	requests := internalHTTPBinRequestsByConn[conn]
+	delete(internalHTTPBinRequestsByConn, conn)
+	for id, state := range requests {
+		if internalHTTPBinRequests[id] == state {
+			delete(internalHTTPBinRequests, id)
 		}
-		finalizeInternalHTTPBinRequestLocked(state, internalHTTPBinResponse{
-			Error: strings.TrimSpace(reason),
-		})
+	}
+	internalHTTPBinMu.Unlock()
+
+	result := internalHTTPBinResponse{Error: strings.TrimSpace(reason)}
+	for _, state := range requests {
+		finalizeInternalHTTPBinRequest(state, result)
 	}
 }
 
@@ -471,13 +586,17 @@ func handleInternalHTTPResponseBinMeta(conn *SafeConn, data Message) bool {
 	}
 
 	internalHTTPBinMu.Lock()
-	defer internalHTTPBinMu.Unlock()
-
-	state, exists := internalHTTPBinRequests[requestID]
-	if !exists {
+	state := internalHTTPBinRequests[requestID]
+	internalHTTPBinMu.Unlock()
+	if state == nil {
 		return strings.HasPrefix(requestID, internalIDPrefix)
 	}
-	if state.Conn != conn || state.DeviceUDID != deviceUDID || state.Completed {
+	if state.Conn != conn || state.DeviceUDID != deviceUDID {
+		return true
+	}
+	state.mu.Lock()
+	defer state.mu.Unlock()
+	if state.Completed {
 		return true
 	}
 
@@ -531,13 +650,17 @@ func handleInternalHTTPResponseBinChunk(conn *SafeConn, requestID string, seq, t
 	}
 
 	internalHTTPBinMu.Lock()
-	defer internalHTTPBinMu.Unlock()
-
-	state, exists := internalHTTPBinRequests[requestID]
-	if !exists {
+	state := internalHTTPBinRequests[requestID]
+	internalHTTPBinMu.Unlock()
+	if state == nil {
 		return strings.HasPrefix(requestID, internalIDPrefix)
 	}
-	if state.Conn != conn || state.DeviceUDID != deviceUDID || state.Completed {
+	if state.Conn != conn || state.DeviceUDID != deviceUDID {
+		return true
+	}
+	state.mu.Lock()
+	defer state.mu.Unlock()
+	if state.Completed {
 		return true
 	}
 
@@ -567,25 +690,33 @@ func handleInternalHTTPResponseBinChunk(conn *SafeConn, requestID string, seq, t
 	}
 
 	if state.ExpectedChunks < total {
-		nextChunks := make([][]byte, total)
-		copy(nextChunks, state.Chunks)
-		state.Chunks = nextChunks
+		state.Chunks = append(state.Chunks, make([]internalHTTPBinChunk, total-state.ExpectedChunks)...)
 		state.ExpectedChunks = total
 	}
 	if seq >= uint32(len(state.Chunks)) {
 		return true
 	}
-	if state.Chunks[seq] == nil {
-		state.Chunks[seq] = append([]byte(nil), chunk...)
-		state.ReceivedChunks++
-		state.ReceivedBytes += len(chunk)
-		if state.ReceivedBytes > internalHTTPBinMaxBodySize {
+	if !state.Chunks[seq].seen {
+		if len(chunk) > internalHTTPBinMaxBodySize-state.ReceivedBytes {
 			finalizeInternalHTTPBinRequestLocked(state, internalHTTPBinResponse{
 				StatusCode: state.Result.StatusCode,
 				Error:      "response body too large",
 			})
 			return true
 		}
+		stored := internalHTTPBinChunk{size: len(chunk), seen: true}
+		if state.ResponseFile == nil {
+			stored.data = bytes.Clone(chunk)
+		} else if _, err := state.ResponseFile.WriteAt(chunk, int64(seq)*internalHTTPBinChunkSize); err != nil {
+			finalizeInternalHTTPBinRequestLocked(state, internalHTTPBinResponse{
+				StatusCode: state.Result.StatusCode,
+				Error:      err.Error(),
+			})
+			return true
+		}
+		state.Chunks[seq] = stored
+		state.ReceivedChunks++
+		state.ReceivedBytes += len(chunk)
 	}
 
 	if state.MetaReceived && state.ExpectedChunks > 0 && state.ReceivedChunks == int(state.ExpectedChunks) {
@@ -599,12 +730,54 @@ func completeInternalHTTPBinBodyLocked(state *internalHTTPBinRequestState) {
 		finalizeInternalHTTPBinRequestLocked(state, internalHTTPBinResponse{Error: "response body size mismatch"})
 		return
 	}
-	body := make([]byte, 0, state.BodySize)
-	for _, chunk := range state.Chunks {
-		body = append(body, chunk...)
+	if state.ResponseFile != nil {
+		if err := compactInternalHTTPBinFile(state.ResponseFile, state.Chunks, state.BodySize); err != nil {
+			finalizeInternalHTTPBinRequestLocked(state, internalHTTPBinResponse{
+				StatusCode: state.Result.StatusCode,
+				Error:      err.Error(),
+			})
+			return
+		}
+	} else {
+		body := make([]byte, 0, state.BodySize)
+		for _, chunk := range state.Chunks {
+			body = append(body, chunk.data...)
+		}
+		state.Result.Body = body
 	}
-	state.Result.Body = body
+	state.Result.BodySize = state.BodySize
 	finalizeInternalHTTPBinRequestLocked(state, state.Result)
+}
+
+func compactInternalHTTPBinFile(file *os.File, chunks []internalHTTPBinChunk, bodySize int) error {
+	// 固定间距接收乱序分片。只有不同于常规分片大小的旧响应才需要移动数据。
+	var buffer []byte
+	var offset int64
+	for seq, chunk := range chunks {
+		slot := int64(seq) * internalHTTPBinChunkSize
+		if chunk.size > 0 && offset != slot {
+			if buffer == nil {
+				buffer = make([]byte, internalHTTPBinChunkSize)
+			}
+			if _, err := file.ReadAt(buffer[:chunk.size], slot); err != nil {
+				return err
+			}
+			if _, err := file.WriteAt(buffer[:chunk.size], offset); err != nil {
+				return err
+			}
+		}
+		offset += int64(chunk.size)
+	}
+	if buffer != nil {
+		return file.Truncate(int64(bodySize))
+	}
+	return nil
+}
+
+func finalizeInternalHTTPBinRequest(state *internalHTTPBinRequestState, result internalHTTPBinResponse) {
+	state.mu.Lock()
+	defer state.mu.Unlock()
+	finalizeInternalHTTPBinRequestLocked(state, result)
 }
 
 func finalizeInternalHTTPBinRequestLocked(state *internalHTTPBinRequestState, result internalHTTPBinResponse) {
@@ -613,9 +786,26 @@ func finalizeInternalHTTPBinRequestLocked(state *internalHTTPBinRequestState, re
 	}
 	state.Completed = true
 	state.Result = result
-	delete(internalHTTPBinRequests, state.RequestID)
+	state.Chunks = nil
+	state.ResponseFile = nil
+
+	internalHTTPBinMu.Lock()
+	removeInternalHTTPBinRequestLocked(state)
+	internalHTTPBinMu.Unlock()
 
 	close(state.Done)
+}
+
+func removeInternalHTTPBinRequestLocked(state *internalHTTPBinRequestState) {
+	if internalHTTPBinRequests[state.RequestID] == state {
+		delete(internalHTTPBinRequests, state.RequestID)
+	}
+	if requests := internalHTTPBinRequestsByConn[state.Conn]; requests[state.RequestID] == state {
+		delete(requests, state.RequestID)
+		if len(requests) == 0 {
+			delete(internalHTTPBinRequestsByConn, state.Conn)
+		}
+	}
 }
 
 func maxInternalHTTPBinChunksForBody(bodySize int) uint32 {

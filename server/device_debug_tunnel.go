@@ -55,15 +55,16 @@ func cloudDeviceDebugTunnelHandler(c *gin.Context) {
 		return
 	}
 
-	mu.Lock()
-	binaryRoutes[requestID] = &BinaryRoute{
+	route := &BinaryRoute{
 		Controller: controllerConn,
 		Devices:    []string{udid},
 	}
+	mu.Lock()
+	binaryRoutes.registerLocked(requestID, route)
 	mu.Unlock()
 	defer func() {
 		mu.Lock()
-		delete(binaryRoutes, requestID)
+		binaryRoutes.removeLocked(requestID, route)
 		mu.Unlock()
 	}()
 

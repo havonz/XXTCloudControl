@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -47,11 +48,6 @@ type scriptFileData struct {
 	IsMainJSON     bool
 }
 
-type md5Result struct {
-	hash string
-	err  error
-}
-
 type pendingScriptFetchRequest struct {
 	requestID  string
 	targetPath string
@@ -69,6 +65,7 @@ type scriptStartSession struct {
 	runPayloadPrepared     bool
 	runName                string
 	remainingFetchRequests map[string]string // requestID -> targetPath
+	fetchRequestsByPath    map[string][]string
 	generation             uint64
 	state                  scriptStartState
 }
@@ -94,9 +91,9 @@ var scriptStartSessions = struct {
 	entries: make(map[string]*scriptStartSession),
 }
 
-func buildScriptStartFetchRequestMap(fetchRequests []pendingScriptFetchRequest) map[string]string {
+func buildScriptStartFetchIndexes(fetchRequests []pendingScriptFetchRequest) (map[string]string, map[string][]string) {
 	if len(fetchRequests) == 0 {
-		return nil
+		return nil, nil
 	}
 
 	remainingFetchRequests := make(map[string]string, len(fetchRequests))
@@ -109,9 +106,13 @@ func buildScriptStartFetchRequestMap(fetchRequests []pendingScriptFetchRequest) 
 		remainingFetchRequests[requestID] = targetPath
 	}
 	if len(remainingFetchRequests) == 0 {
-		return nil
+		return nil, nil
 	}
-	return remainingFetchRequests
+	byPath := make(map[string][]string, len(remainingFetchRequests))
+	for requestID, targetPath := range remainingFetchRequests {
+		byPath[targetPath] = append(byPath[targetPath], requestID)
+	}
+	return remainingFetchRequests, byPath
 }
 
 func broadcastScriptStartState(deviceID string, state scriptStartState) {
@@ -152,7 +153,7 @@ func createScriptStartSession(
 	if deviceID == "" {
 		return 0, false
 	}
-	remainingFetchRequests := buildScriptStartFetchRequestMap(fetchRequests)
+	remainingFetchRequests, fetchRequestsByPath := buildScriptStartFetchIndexes(fetchRequests)
 	if len(fetchRequests) > 0 && len(remainingFetchRequests) == 0 {
 		return 0, false
 	}
@@ -162,6 +163,7 @@ func createScriptStartSession(
 		runPayloadPrepared:     runPayloadPrepared,
 		runName:                runName,
 		remainingFetchRequests: remainingFetchRequests,
+		fetchRequestsByPath:    fetchRequestsByPath,
 		state: scriptStartState{
 			Active:     true,
 			Cancelable: true,
@@ -187,7 +189,7 @@ func createScriptStartSession(
 
 	broadcastScriptStartState(deviceID, state)
 
-	if len(session.remainingFetchRequests) > 0 && scriptStartWaitTimeout > 0 {
+	if len(fetchRequests) > 0 && scriptStartWaitTimeout > 0 {
 		go func(device string, gen uint64, wait time.Duration) {
 			time.Sleep(wait)
 
@@ -405,9 +407,9 @@ func resolveAndCompletePendingFetch(
 		return nil, "", false
 	}
 
-	// Resolve the requestID: either given directly or looked up via targetPath.
 	resolvedID := requestID
 	resolvedPath := ""
+	pathIndex := 0
 	if resolvedID != "" {
 		var exists bool
 		resolvedPath, exists = entry.remainingFetchRequests[resolvedID]
@@ -415,18 +417,15 @@ func resolveAndCompletePendingFetch(
 			scriptStartSessions.Unlock()
 			return nil, "", false
 		}
+		pathIndex = slices.Index(entry.fetchRequestsByPath[resolvedPath], resolvedID)
 	} else {
-		for id, pendingPath := range entry.remainingFetchRequests {
-			if pendingPath == targetPath {
-				resolvedID = id
-				resolvedPath = pendingPath
-				break
-			}
-		}
-		if resolvedID == "" {
+		requests := entry.fetchRequestsByPath[targetPath]
+		if len(requests) == 0 {
 			scriptStartSessions.Unlock()
 			return nil, "", false
 		}
+		pathIndex = len(requests) - 1
+		resolvedID, resolvedPath = requests[pathIndex], targetPath
 	}
 
 	if !success {
@@ -446,6 +445,16 @@ func resolveAndCompletePendingFetch(
 	}
 
 	delete(entry.remainingFetchRequests, resolvedID)
+	requests := entry.fetchRequestsByPath[resolvedPath]
+	if len(requests) == 1 {
+		delete(entry.fetchRequestsByPath, resolvedPath)
+	} else {
+		// ACKs with a request ID can complete out of order. A legacy ACK can match any request for this path.
+		last := len(requests) - 1
+		requests[pathIndex] = requests[last]
+		requests[last] = ""
+		entry.fetchRequestsByPath[resolvedPath] = requests[:last]
+	}
 	if len(entry.remainingFetchRequests) > 0 {
 		scriptStartSessions.Unlock()
 		return nil, "", true
@@ -610,7 +619,7 @@ func cloneScriptFileDataSlice(src []scriptFileData) []scriptFileData {
 }
 
 func scriptPackageCacheKey(scriptRootPath string, scriptName string, isDir bool, isPiled bool) string {
-	return fmt.Sprintf("%s|%s|%t|%t", scriptRootPath, scriptName, isDir, isPiled)
+	return fmt.Sprintf("%s\x00%s\x00%t\x00%t", scriptRootPath, scriptName, isDir, isPiled)
 }
 
 func appendScriptSourceFile(files []scriptFileData, targetPath string, sourcePath string, size int64) []scriptFileData {
@@ -745,24 +754,10 @@ func collectScannedScriptFiles(scannedFiles []scriptFileData) ([]scriptFileData,
 }
 
 func collectScriptFilesCached(scriptRootPath string, scriptName string, isDir bool, isPiled bool) ([]scriptFileData, error) {
-	signature, scannedFiles, err := scanScriptFilesForPackage(scriptRootPath, scriptName, isDir, isPiled)
-	if err != nil {
-		return nil, err
-	}
-
 	cacheKey := scriptPackageCacheKey(scriptRootPath, scriptName, isDir, isPiled)
-	if files, ok := scriptPackageCache.get(cacheKey, signature); ok {
-		return files, nil
-	}
-
-	filesToSend, err := collectScannedScriptFiles(scannedFiles)
-	if err != nil {
-		return nil, err
-	}
-
-	scriptPackageCache.put(cacheKey, signature, filesToSend)
-
-	return filesToSend, nil
+	return scriptPackageCache.collect(cacheKey, func() (string, []scriptFileData, error) {
+		return scanScriptFilesForPackage(scriptRootPath, scriptName, isDir, isPiled)
+	})
 }
 
 func getSelectableScriptPath(basePath string, name string, isDir bool) (string, bool) {
@@ -794,12 +789,10 @@ func getSelectableScriptPath(basePath string, name string, isDir bool) (string, 
 	return "", false
 }
 
-func calculateLargeFileMD5(filesToSend []scriptFileData, knownHashes map[string]string) map[string]md5Result {
-	largeFileMD5 := make(map[string]md5Result)
-	for _, f := range filesToSend {
-		if f.Data != "" {
-			continue
-		}
+func calculateLargeFileMD5(largeFiles []scriptFileData, knownHashes map[string]string) map[string]md5Result {
+	largeFileMD5 := make(map[string]md5Result, len(largeFiles))
+	var paths []string
+	for _, f := range largeFiles {
 		if _, exists := largeFileMD5[f.SourcePath]; exists {
 			continue
 		}
@@ -807,14 +800,15 @@ func calculateLargeFileMD5(filesToSend []scriptFileData, knownHashes map[string]
 			largeFileMD5[f.SourcePath] = md5Result{hash: hash}
 			continue
 		}
-
-		md5Hash, err := md5Cache.get(f.SourcePath, nil)
-		if err != nil {
-			fmt.Printf("❌ Failed to calculate MD5 for %s: %v\n", f.SourcePath, err)
-			largeFileMD5[f.SourcePath] = md5Result{err: err}
-			continue
+		largeFileMD5[f.SourcePath] = md5Result{}
+		paths = append(paths, f.SourcePath)
+	}
+	for i, result := range md5Cache.getBatch(paths) {
+		path := paths[i]
+		if result.err != nil {
+			fmt.Printf("❌ Failed to calculate MD5 for %s: %v\n", path, result.err)
 		}
-		largeFileMD5[f.SourcePath] = md5Result{hash: md5Hash}
+		largeFileMD5[path] = result
 	}
 	return largeFileMD5
 }
@@ -1214,9 +1208,9 @@ func validateScriptMainConfig(mainObj map[string]interface{}, config map[string]
 	return nil
 }
 
-func loadScriptMainJSONForValidation(scriptPath string) (map[string]interface{}, bool, error) {
+func loadScriptMainJSONForValidation(readFile func(string) ([]byte, error), scriptPath string) (map[string]interface{}, bool, error) {
 	mainJSONPath := filepath.Join(scriptPath, "lua", "scripts", "main.json")
-	data, err := os.ReadFile(mainJSONPath)
+	data, err := readFile(mainJSONPath)
 	if err != nil {
 		if os.IsNotExist(err) {
 			return nil, false, nil
@@ -1231,8 +1225,8 @@ func loadScriptMainJSONForValidation(scriptPath string) (map[string]interface{},
 	return mainObj, true, nil
 }
 
-func validateScriptRequestConfig(scriptPath string, devices []string, configIndex map[string]map[string]interface{}) error {
-	mainObj, exists, err := loadScriptMainJSONForValidation(scriptPath)
+func validateScriptRequestConfig(readFile func(string) ([]byte, error), scriptPath string, devices []string, configIndex map[string]map[string]interface{}) error {
+	mainObj, exists, err := loadScriptMainJSONForValidation(readFile, scriptPath)
 	if err != nil {
 		if exists {
 			return fmt.Errorf("failed to parse main.json")
@@ -1386,7 +1380,7 @@ func (s *scriptFileSender) sendSmallFilesToConn(conn *SafeConn, udid string) err
 		}
 	}()
 	for index, f := range s.files {
-		if f.Data == "" {
+		if f.Size >= scriptLargeFileThreshold {
 			continue
 		}
 		requestID := batchID + ":" + strconv.Itoa(index)
@@ -1420,6 +1414,9 @@ func scriptsSendHandler(c *gin.Context) {
 
 	if req.Name == "" {
 		jsonError(c, http.StatusBadRequest, "script name is required")
+		return
+	}
+	if respondOfflineMCPScript(c, req, false) {
 		return
 	}
 
@@ -1528,6 +1525,9 @@ func scriptsSendAndStartHandler(c *gin.Context) {
 		}
 
 		c.JSON(http.StatusOK, gin.H{"success": true, "device_selected": true})
+		return
+	}
+	if respondOfflineMCPScript(c, req, true) {
 		return
 	}
 
@@ -1786,7 +1786,9 @@ func scriptConfigSaveHandler(c *gin.Context) {
 		return
 	}
 
-	if err := os.WriteFile(mainJsonPath, newData, 0644); err != nil {
+	err = os.WriteFile(mainJsonPath, newData, 0644)
+	invalidateManagedDirectorySnapshots()
+	if err != nil {
 		jsonError(c, http.StatusInternalServerError, "failed to save file")
 		return
 	}

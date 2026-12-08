@@ -11,6 +11,109 @@ import (
 	"time"
 )
 
+func TestFileMD5CacheBatchesDeduplicateAndBoundColdHashes(t *testing.T) {
+	dir := t.TempDir()
+	paths := make([]string, md5FileWorkers*3)
+	for i := range paths {
+		paths[i] = filepath.Join(dir, fmt.Sprintf("payload-%d.bin", i))
+		if err := os.WriteFile(paths[i], []byte("payload"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	started := make(chan struct{}, len(paths))
+	blocked := make(chan struct{})
+	release := sync.OnceFunc(func() { close(blocked) })
+	t.Cleanup(release)
+	var active, hashes atomic.Int32
+	cache := fileMD5Cache{
+		entries:   make(map[string]md5CacheEntry),
+		pending:   make(map[md5FileVersion]*pendingMD5),
+		hashSlots: make(chan struct{}, md5FileWorkers),
+		hashFile: func(path string) (string, error) {
+			hashes.Add(1)
+			simultaneous := active.Add(1)
+			if int(simultaneous) > md5FileWorkers {
+				t.Errorf("%d cold hashes exceeded %d slots", simultaneous, md5FileWorkers)
+			}
+			defer active.Add(-1)
+			started <- struct{}{}
+			<-blocked
+			return filepath.Base(path), nil
+		},
+	}
+	done := make(chan []md5Result, 2)
+	go func() { done <- cache.getBatch(paths) }()
+	go func() { done <- cache.getBatch(paths) }()
+	for range md5FileWorkers {
+		select {
+		case <-started:
+		case <-time.After(time.Second):
+			t.Fatal("cold batch did not start all available workers")
+		}
+	}
+	release()
+	for range 2 {
+		var results []md5Result
+		select {
+		case results = <-done:
+		case <-time.After(time.Second):
+			t.Fatal("cold batch did not finish")
+		}
+		if len(results) != len(paths) {
+			t.Fatalf("cold batch returned %d results, want %d", len(results), len(paths))
+		}
+		for i, result := range results {
+			if result.hash != filepath.Base(paths[i]) || result.err != nil {
+				t.Fatalf("unexpected hash result at %d: %+v", i, result)
+			}
+		}
+	}
+	if int(hashes.Load()) != len(paths) {
+		t.Fatalf("two batches hashed %d files, want %d", hashes.Load(), len(paths))
+	}
+}
+
+func BenchmarkColdLargeFileMD5(b *testing.B) {
+	dir := b.TempDir()
+	const size = 8 * 1024 * 1024
+	paths := make([]string, 8)
+	content := make([]byte, size)
+	for i := range paths {
+		paths[i] = filepath.Join(dir, fmt.Sprintf("payload-%d.bin", i))
+		if err := os.WriteFile(paths[i], content, 0600); err != nil {
+			b.Fatal(err)
+		}
+	}
+	for _, parallel := range []bool{false, true} {
+		name := "serial_baseline"
+		if parallel {
+			name = "worker_pool"
+		}
+		b.Run(name, func(b *testing.B) {
+			b.SetBytes(int64(size * len(paths)))
+			for b.Loop() {
+				cache := fileMD5Cache{
+					entries: make(map[string]md5CacheEntry), pending: make(map[md5FileVersion]*pendingMD5),
+					hashFile: calculateFileMD5, hashSlots: make(chan struct{}, md5FileWorkers),
+				}
+				if parallel {
+					for _, result := range cache.getBatch(paths) {
+						if result.err != nil {
+							b.Fatal(result.err)
+						}
+					}
+				} else {
+					for _, path := range paths {
+						if _, err := cache.get(path, nil); err != nil {
+							b.Fatal(err)
+						}
+					}
+				}
+			}
+		})
+	}
+}
+
 func TestFileMD5CacheCoalescesConcurrentMisses(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "payload.bin")
 	if err := os.WriteFile(path, make([]byte, 16*1024*1024), 0600); err != nil {

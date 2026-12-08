@@ -21,11 +21,6 @@ func TestFileCommandStaysOnRequestedDeviceSession(t *testing.T) {
 	setupSnapshotBatchDeviceState(t, map[string]*SafeConn{}, map[string]any{}, map[*SafeConn]string{})
 	ensureController(controller)
 	const udid = "session-test"
-	t.Cleanup(func() {
-		mu.Lock()
-		delete(deviceLife, udid)
-		mu.Unlock()
-	})
 	register := func(device *SafeConn) float64 {
 		t.Helper()
 		err := handleMessage(device, Message{Type: "app/state", Body: fields{"system": fields{"udid": udid}}})

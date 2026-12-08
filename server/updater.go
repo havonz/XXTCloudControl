@@ -929,19 +929,27 @@ func (u *UpdaterService) downloadAssetWithFallback(ctx context.Context, asset Up
 	if len(urls) == 0 {
 		return fmt.Errorf("missing asset download url")
 	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	expected := strings.TrimSpace(strings.ToLower(asset.SHA256))
+	if expected != "" {
+		if info, err := os.Stat(targetFile); err == nil && info.Mode().IsRegular() && verifyFileSHA256(targetFile, expected) == nil {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			u.updateDownloadProgress(info.Size(), info.Size())
+			return nil
+		}
+	}
 
 	errs := make([]string, 0, len(urls))
 	for _, assetURL := range urls {
 		u.updateDownloadProgress(0, 0)
-		if err := u.downloadFile(ctx, assetURL, targetFile, u.updateDownloadProgress); err != nil {
+		if err := u.downloadFile(ctx, assetURL, targetFile, expected, u.updateDownloadProgress); err != nil {
 			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 				return err
 			}
-			errs = append(errs, fmt.Sprintf("%s: %v", assetURL, err))
-			_ = os.Remove(targetFile)
-			continue
-		}
-		if err := verifyFileSHA256(targetFile, asset.SHA256); err != nil {
 			errs = append(errs, fmt.Sprintf("%s: %v", assetURL, err))
 			_ = os.Remove(targetFile)
 			continue
@@ -952,15 +960,10 @@ func (u *UpdaterService) downloadAssetWithFallback(ctx context.Context, asset Up
 	return fmt.Errorf("all asset download sources failed: %s", strings.Join(errs, "; "))
 }
 
-func (u *UpdaterService) downloadFile(ctx context.Context, url string, target string, onProgress func(downloadedBytes int64, totalBytes int64)) error {
+func (u *UpdaterService) downloadFile(ctx context.Context, url, target, expected string, onProgress func(downloadedBytes int64, totalBytes int64)) error {
 	tempFile := target + ".part"
 	_ = os.Remove(tempFile)
-	cleanupTemp := true
-	defer func() {
-		if cleanupTemp {
-			_ = os.Remove(tempFile)
-		}
-	}()
+	defer os.Remove(tempFile)
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
@@ -988,13 +991,18 @@ func (u *UpdaterService) downloadFile(ctx context.Context, url string, target st
 	if err != nil {
 		return err
 	}
+	defer out.Close()
+	digest := sha256.New()
+	var writer io.Writer = out
+	if expected != "" {
+		writer = io.MultiWriter(out, digest)
+	}
 	buf := make([]byte, 128*1024)
 	var downloadedBytes int64
 	for {
 		n, readErr := resp.Body.Read(buf)
 		if n > 0 {
-			if _, err := out.Write(buf[:n]); err != nil {
-				out.Close()
+			if _, err := writer.Write(buf[:n]); err != nil {
 				return err
 			}
 			downloadedBytes += int64(n)
@@ -1006,14 +1014,18 @@ func (u *UpdaterService) downloadFile(ctx context.Context, url string, target st
 			break
 		}
 		if readErr != nil {
-			out.Close()
 			return readErr
 		}
 	}
 	if err := out.Close(); err != nil {
 		return err
 	}
-	cleanupTemp = false
+	if expected != "" && hex.EncodeToString(digest.Sum(nil)) != expected {
+		return fmt.Errorf("checksum mismatch for %s", filepath.Base(target))
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	return os.Rename(tempFile, target)
 }
 

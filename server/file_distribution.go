@@ -14,7 +14,10 @@ import (
 	"github.com/google/uuid"
 )
 
-const filePushConcurrency = 6
+const (
+	filePushConcurrency     = 6
+	filePushInlineThreshold = 128 * 1024
+)
 
 type filePushRequest struct {
 	DeviceSN          string   `json:"deviceSN"`
@@ -34,6 +37,7 @@ type filePushSource struct {
 	smallPayload []byte
 	targets      map[string]*SafeConn
 	md5          string
+	offline      bool
 }
 
 func prepareFilePushSource(c *gin.Context, req filePushRequest) *filePushSource {
@@ -43,6 +47,13 @@ func prepareFilePushSource(c *gin.Context, req filePushRequest) *filePushSource 
 		return nil
 	}
 	staged, isStaged := c.Request.Context().Value(mcpStageKey{}).(mcpDistributionSource)
+	if staged.offline != nil {
+		if staged.offline.isDir {
+			jsonError(c, http.StatusBadRequest, "cannot push a directory")
+			return nil
+		}
+		return &filePushSource{size: staged.offline.size, offline: true}
+	}
 	if isStaged {
 		filePath = staged.path
 	}
@@ -64,7 +75,7 @@ func prepareFilePushSource(c *gin.Context, req filePushRequest) *filePushSource 
 	if isStaged {
 		source.targets = staged.targets
 	}
-	if info.Size() < 128*1024 {
+	if info.Size() < filePushInlineThreshold {
 		content, err := os.ReadFile(filePath)
 		if err != nil {
 			jsonError(c, http.StatusInternalServerError, "failed to read file")
@@ -111,6 +122,12 @@ func pushPreparedFileToDevice(source *filePushSource, req filePushRequest, devic
 			finishDeviceFileTransfer(requestID)
 		}
 	}()
+	if source.offline {
+		if source.size >= filePushInlineThreshold {
+			broadcastDeviceMessage(deviceSN, "device.transfer.download_file", map[string]any{"name": filepath.Base(req.Path)})
+		}
+		return nil, http.StatusBadRequest, errors.New("device not connected")
+	}
 	if source.smallPayload != nil {
 		if conn == nil {
 			return nil, http.StatusBadRequest, errors.New("device not connected")

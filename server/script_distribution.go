@@ -44,7 +44,7 @@ func prepareScriptDistribution(c *gin.Context, req scriptSendRequest) *scriptDis
 	}
 	configIndex := buildDeviceScriptConfigIndex(scriptName, req.SelectedGroups)
 	if isDir {
-		if err := validateScriptRequestConfig(scriptPath, req.Devices, configIndex); err != nil {
+		if err := validateScriptRequestConfig(os.ReadFile, scriptPath, req.Devices, configIndex); err != nil {
 			jsonError(c, http.StatusBadRequest, err.Error())
 			return nil
 		}
@@ -60,7 +60,7 @@ func prepareScriptDistribution(c *gin.Context, req scriptSendRequest) *scriptDis
 	}
 	largeFiles := make([]scriptFileData, 0)
 	for _, file := range files {
-		if file.Data == "" {
+		if file.Size >= scriptLargeFileThreshold {
 			largeFiles = append(largeFiles, file)
 		}
 	}

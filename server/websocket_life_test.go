@@ -1,6 +1,11 @@
 package main
 
-import "testing"
+import (
+	"testing"
+	"time"
+
+	"github.com/gorilla/websocket"
+)
 
 func TestGetDeviceLifeLimitUsesPingTimeoutConfig(t *testing.T) {
 	backup := serverConfig
@@ -31,37 +36,46 @@ func TestGetDeviceLifeLimitFallsBackToDefaultConfig(t *testing.T) {
 	}
 }
 
-func TestResetDeviceLifeUsesConfiguredLimit(t *testing.T) {
+func TestWebSocketActivityRetainsPingRoundTimeout(t *testing.T) {
 	configBackup := serverConfig
-	mu.Lock()
-	linksBackup := deviceLinksMap
-	lifeBackup := deviceLife
-	deviceLinksMap = make(map[*SafeConn]string)
-	deviceLife = make(map[string]int)
-	mu.Unlock()
-	defer func() {
-		serverConfig = configBackup
-		mu.Lock()
-		deviceLinksMap = linksBackup
-		deviceLife = lifeBackup
-		mu.Unlock()
-	}()
-
-	serverConfig.PingTimeout = 9
-	conn := &SafeConn{}
-	udid := "udid-test"
-
-	mu.Lock()
-	deviceLinksMap[conn] = udid
-	deviceLife[udid] = 1
-	mu.Unlock()
-
-	resetDeviceLife(conn)
-
-	mu.RLock()
-	got := deviceLife[udid]
-	mu.RUnlock()
-	if got != 9 {
-		t.Fatalf("expected life reset to 9, got %d", got)
+	t.Cleanup(func() { serverConfig = configBackup })
+	serverConfig.PingTimeout = 2
+	ping := make(chan struct{}, 4)
+	conn := &SafeConn{writeMessageHook: func(kind int, _ []byte) error {
+		if kind == websocket.PingMessage {
+			ping <- struct{}{}
+		}
+		return nil
+	}}
+	const udid = "activity-test"
+	setupSnapshotBatchDeviceState(t, map[string]*SafeConn{udid: conn}, nil, map[*SafeConn]string{conn: udid})
+	noteDeviceActivity(conn)
+	for range 2 {
+		sendPingToAllDevices()
+		waitForWebSocketSignal(t, ping)
 	}
+
+	// The read loop must be able to record activity while the hub lock is held.
+	refreshed := make(chan struct{})
+	mu.Lock()
+	go func() {
+		noteDeviceActivity(conn)
+		close(refreshed)
+	}()
+	select {
+	case <-refreshed:
+		mu.Unlock()
+	case <-time.After(time.Second):
+		mu.Unlock()
+		t.Fatal("recording inbound activity blocked on the hub lock")
+	}
+	for range 2 {
+		sendPingToAllDevices()
+		waitForWebSocketSignal(t, ping)
+	}
+	sendPingToAllDevices()
+	waitForWebSocketCondition(t, func() bool {
+		_, connected := getDeviceUDIDByConn(conn)
+		return !connected
+	})
 }

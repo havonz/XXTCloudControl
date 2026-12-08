@@ -64,7 +64,7 @@ func setupHTTPBinProxyTestState(t *testing.T, controllerConn, deviceConn *SafeCo
 	deviceLinks = map[string]*SafeConn{"device-http-bin": deviceConn}
 	deviceLinksMap = map[*SafeConn]string{}
 	controllers = map[*SafeConn]bool{}
-	binaryRoutes = map[string]*BinaryRoute{}
+	binaryRoutes = newBinaryRouteIndex()
 	mu.Unlock()
 
 	t.Cleanup(func() {
@@ -73,6 +73,9 @@ func setupHTTPBinProxyTestState(t *testing.T, controllerConn, deviceConn *SafeCo
 		deviceLinks = deviceLinksBackup
 		deviceLinksMap = deviceLinksMapBackup
 		controllers = controllersBackup
+		for id, route := range binaryRoutes.byRequest {
+			binaryRoutes.removeLocked(id, route)
+		}
 		binaryRoutes = binaryRoutesBackup
 		mu.Unlock()
 		resetUsedNoncesForTest()

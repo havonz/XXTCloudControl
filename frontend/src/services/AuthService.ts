@@ -23,11 +23,147 @@ export interface Device {
   [key: string]: any;
 }
 
+const TEXT_ENCODER = new TextEncoder();
+
+const HEX_TABLE: string[] = Array.from({ length: 256 }, (_, value) => value.toString(16).padStart(2, '0'));
+
+const SHA256_K = new Uint32Array([
+  0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+  0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+  0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+  0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+  0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+  0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+  0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+  0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+]);
+
+const SHA256_INIT = new Uint32Array([
+  0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+  0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+]);
+
+// Reusable single-threaded scratch buffers eliminate per-call TypedArray GC churn on hot WS frames.
+const SHA256_W = new Uint32Array(64);
+const SHA256_STATE = new Uint32Array(8);
+const SHA256_TAIL = new Uint8Array(64);
+const SHA256_INNER_OUT = new Uint8Array(32);
+const SHA256_OUTER_OUT = new Uint8Array(32);
+const RANDOM_16 = new Uint8Array(16);
+
+interface HmacKeySchedule {
+  innerInit: Uint32Array;
+  outerInit: Uint32Array;
+}
+
+const HMAC_CACHE_LIMIT = 8;
+
+function bytesToHex(bytes: Uint8Array): string {
+  let hex = '';
+  for (let i = 0; i < bytes.length; i++) {
+    hex += HEX_TABLE[bytes[i]];
+  }
+  return hex;
+}
+
+function sha256CompressBlock(state: Uint32Array, block: Uint8Array, offset: number): void {
+  const w = SHA256_W;
+  for (let j = 0; j < 16; j++) {
+    const idx = offset + (j << 2);
+    w[j] = ((block[idx] << 24) | (block[idx + 1] << 16) | (block[idx + 2] << 8) | block[idx + 3]) >>> 0;
+  }
+
+  for (let j = 16; j < 64; j++) {
+    const w15 = w[j - 15];
+    const w2 = w[j - 2];
+    const s0 = ((w15 >>> 7) | (w15 << 25)) ^ ((w15 >>> 18) | (w15 << 14)) ^ (w15 >>> 3);
+    const s1 = ((w2 >>> 17) | (w2 << 15)) ^ ((w2 >>> 19) | (w2 << 13)) ^ (w2 >>> 10);
+    w[j] = (w[j - 16] + s0 + w[j - 7] + s1) >>> 0;
+  }
+
+  let a = state[0], b = state[1], c = state[2], d = state[3];
+  let e = state[4], f = state[5], g = state[6], h = state[7];
+
+  for (let j = 0; j < 64; j++) {
+    const S1 = ((e >>> 6) | (e << 26)) ^ ((e >>> 11) | (e << 21)) ^ ((e >>> 25) | (e << 7));
+    const ch = (e & f) ^ (~e & g);
+    const temp1 = (h + S1 + ch + SHA256_K[j] + w[j]) >>> 0;
+    const S0 = ((a >>> 2) | (a << 30)) ^ ((a >>> 13) | (a << 19)) ^ ((a >>> 22) | (a << 10));
+    const maj = (a & b) ^ (a & c) ^ (b & c);
+    const temp2 = (S0 + maj) >>> 0;
+
+    h = g; g = f; f = e; e = (d + temp1) >>> 0;
+    d = c; c = b; b = a; a = (temp1 + temp2) >>> 0;
+  }
+
+  state[0] = (state[0] + a) >>> 0;
+  state[1] = (state[1] + b) >>> 0;
+  state[2] = (state[2] + c) >>> 0;
+  state[3] = (state[3] + d) >>> 0;
+  state[4] = (state[4] + e) >>> 0;
+  state[5] = (state[5] + f) >>> 0;
+  state[6] = (state[6] + g) >>> 0;
+  state[7] = (state[7] + h) >>> 0;
+}
+
+function sha256Finalize(
+  state: Uint32Array,
+  message: Uint8Array,
+  prefixByteLen: number,
+  out: Uint8Array,
+): void {
+  const msgLen = message.length;
+  const fullBlocksEnd = msgLen & ~63;
+  for (let offset = 0; offset < fullBlocksEnd; offset += 64) {
+    sha256CompressBlock(state, message, offset);
+  }
+
+  const rem = msgLen - fullBlocksEnd;
+  const tail = SHA256_TAIL;
+  for (let i = 0; i < rem; i++) {
+    tail[i] = message[fullBlocksEnd + i];
+  }
+  tail[rem] = 0x80;
+
+  if (rem >= 56) {
+    tail.fill(0, rem + 1, 64);
+    sha256CompressBlock(state, tail, 0);
+    tail.fill(0, 0, 56);
+  } else {
+    tail.fill(0, rem + 1, 56);
+  }
+
+  const totalBytes = prefixByteLen + msgLen;
+  const bitLenHi = Math.floor(totalBytes / 0x20000000);
+  const bitLenLo = (totalBytes * 8) >>> 0;
+  tail[56] = (bitLenHi >>> 24) & 0xff;
+  tail[57] = (bitLenHi >>> 16) & 0xff;
+  tail[58] = (bitLenHi >>> 8) & 0xff;
+  tail[59] = bitLenHi & 0xff;
+  tail[60] = (bitLenLo >>> 24) & 0xff;
+  tail[61] = (bitLenLo >>> 16) & 0xff;
+  tail[62] = (bitLenLo >>> 8) & 0xff;
+  tail[63] = bitLenLo & 0xff;
+  sha256CompressBlock(state, tail, 0);
+
+  for (let i = 0; i < 8; i++) {
+    const v = state[i];
+    const o = i << 2;
+    out[o] = (v >>> 24) & 0xff;
+    out[o + 1] = (v >>> 16) & 0xff;
+    out[o + 2] = (v >>> 8) & 0xff;
+    out[o + 3] = v & 0xff;
+  }
+}
+
 export class AuthService {
   private static instance: AuthService;
   private isAuthenticated: boolean = false;
   private currentCredentials: LoginCredentials | null = null;
   private serverTimeOffsetSec: number = 0;
+  private hmacScheduleCache = new Map<string, HmacKeySchedule>();
+  private cachedRawPassword: string | null = null;
+  private cachedPasshash: string = '';
 
   static getInstance(): AuthService {
     if (!AuthService.instance) {
@@ -66,170 +202,93 @@ export class AuthService {
   }
 
   /**
-   * 纯JavaScript SHA-256实现（完全不依赖crypto API）
+   * 纯JavaScript SHA-256实现（完全不依赖crypto API，复用静态缓冲减少高频帧分配）
    */
-  private sha256(message: Uint8Array): Uint8Array {
-    // SHA-256常量
-    const K = new Uint32Array([
-      0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
-      0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
-      0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
-      0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
-      0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
-      0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
-      0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
-      0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2
-    ]);
-    
-    // 初始哈希值
-    let h0 = 0x6a09e667, h1 = 0xbb67ae85, h2 = 0x3c6ef372, h3 = 0xa54ff53a;
-    let h4 = 0x510e527f, h5 = 0x9b05688c, h6 = 0x1f83d9ab, h7 = 0x5be0cd19;
-    
-    // 预处理消息
-    const msgLen = message.length;
-    const bitLen = msgLen * 8;
-    
-    // 添加填充
-    const paddedLen = Math.ceil((msgLen + 9) / 64) * 64;
-    const padded = new Uint8Array(paddedLen);
-    padded.set(message);
-    padded[msgLen] = 0x80;
-    
-    // 添加长度（大端序64位）
-    const view = new DataView(padded.buffer);
-    view.setUint32(paddedLen - 4, bitLen & 0xffffffff, false);
-    view.setUint32(paddedLen - 8, Math.floor(bitLen / 0x100000000), false);
-    
-    // 处理每个512位块
-    for (let i = 0; i < paddedLen; i += 64) {
-      const w = new Uint32Array(64);
-      
-      // 拷贝数据
-      for (let j = 0; j < 16; j++) {
-        w[j] = view.getUint32(i + j * 4, false);
-      }
-      
-      // 扩展
-      for (let j = 16; j < 64; j++) {
-        const s0 = this.rotr(w[j - 15], 7) ^ this.rotr(w[j - 15], 18) ^ (w[j - 15] >>> 3);
-        const s1 = this.rotr(w[j - 2], 17) ^ this.rotr(w[j - 2], 19) ^ (w[j - 2] >>> 10);
-        w[j] = (w[j - 16] + s0 + w[j - 7] + s1) >>> 0;
-      }
-      
-      // 初始化工作变量
-      let a = h0, b = h1, c = h2, d = h3, e = h4, f = h5, g = h6, h = h7;
-      
-      // 主循环
-      for (let j = 0; j < 64; j++) {
-        const S1 = this.rotr(e, 6) ^ this.rotr(e, 11) ^ this.rotr(e, 25);
-        const ch = (e & f) ^ (~e & g);
-        const temp1 = (h + S1 + ch + K[j] + w[j]) >>> 0;
-        const S0 = this.rotr(a, 2) ^ this.rotr(a, 13) ^ this.rotr(a, 22);
-        const maj = (a & b) ^ (a & c) ^ (b & c);
-        const temp2 = (S0 + maj) >>> 0;
-        
-        h = g; g = f; f = e; e = (d + temp1) >>> 0;
-        d = c; c = b; b = a; a = (temp1 + temp2) >>> 0;
-      }
-      
-      // 更新哈希值
-      h0 = (h0 + a) >>> 0; h1 = (h1 + b) >>> 0; h2 = (h2 + c) >>> 0; h3 = (h3 + d) >>> 0;
-      h4 = (h4 + e) >>> 0; h5 = (h5 + f) >>> 0; h6 = (h6 + g) >>> 0; h7 = (h7 + h) >>> 0;
+  private sha256Into(message: Uint8Array, out: Uint8Array): Uint8Array {
+    SHA256_STATE.set(SHA256_INIT);
+    sha256Finalize(SHA256_STATE, message, 0, out);
+    return out;
+  }
+
+  private getHmacSchedule(key: string): HmacKeySchedule {
+    const cached = this.hmacScheduleCache.get(key);
+    if (cached) {
+      return cached;
     }
-    
-    // 输出结果
-    const result = new Uint8Array(32);
-    const resultView = new DataView(result.buffer);
-    resultView.setUint32(0, h0, false); resultView.setUint32(4, h1, false);
-    resultView.setUint32(8, h2, false); resultView.setUint32(12, h3, false);
-    resultView.setUint32(16, h4, false); resultView.setUint32(20, h5, false);
-    resultView.setUint32(24, h6, false); resultView.setUint32(28, h7, false);
-    
-    return result;
+
+    const keyBytes = TEXT_ENCODER.encode(key);
+    const blockSize = 64;
+    const paddedKey = new Uint8Array(blockSize);
+    if (keyBytes.length > blockSize) {
+      this.sha256Into(keyBytes, SHA256_INNER_OUT);
+      paddedKey.set(SHA256_INNER_OUT);
+    } else {
+      paddedKey.set(keyBytes);
+    }
+
+    const padBlock = new Uint8Array(blockSize);
+    const innerInit = new Uint32Array(SHA256_INIT);
+    for (let i = 0; i < blockSize; i++) {
+      padBlock[i] = paddedKey[i] ^ 0x36;
+    }
+    sha256CompressBlock(innerInit, padBlock, 0);
+
+    const outerInit = new Uint32Array(SHA256_INIT);
+    for (let i = 0; i < blockSize; i++) {
+      padBlock[i] = paddedKey[i] ^ 0x5c;
+    }
+    sha256CompressBlock(outerInit, padBlock, 0);
+
+    const schedule: HmacKeySchedule = { innerInit, outerInit };
+    if (this.hmacScheduleCache.size >= HMAC_CACHE_LIMIT) {
+      const oldestKey = this.hmacScheduleCache.keys().next().value;
+      if (oldestKey !== undefined) {
+        this.hmacScheduleCache.delete(oldestKey);
+      }
+    }
+    this.hmacScheduleCache.set(key, schedule);
+    return schedule;
   }
-  
+
   /**
-   * 右旋转函数
-   */
-  private rotr(n: number, b: number): number {
-    return (n >>> b) | (n << (32 - b));
-  }
-  
-  /**
-   * HMAC-SHA256 实现
+   * HMAC-SHA256 实现（预压缩 ipad/opad 状态并缓存，避免每帧重复编码和拼接）
    */
   public hmacSHA256(key: string, message: string): string {
-    // 将字符串转换为字节数组
-    const keyBytes = new TextEncoder().encode(key);
-    const messageBytes = new TextEncoder().encode(message);
-    
-    // HMAC算法常量
-    const blockSize = 64; // SHA-256的块大小
-    const opad = 0x5c;
-    const ipad = 0x36;
-    
-    // 如果key长度大于块大小，先哈希key
-    let keyArray: Uint8Array;
-    if (keyBytes.length > blockSize) {
-      keyArray = this.sha256(keyBytes);
-    } else {
-      keyArray = new Uint8Array(keyBytes);
-    }
-    
-    // 将key填充到块大小
-    const paddedKey = new Uint8Array(blockSize);
-    paddedKey.set(keyArray);
-    
-    // 创建内部和外部填充
-    const innerPadding = new Uint8Array(blockSize);
-    const outerPadding = new Uint8Array(blockSize);
-    
-    for (let i = 0; i < blockSize; i++) {
-      innerPadding[i] = paddedKey[i] ^ ipad;
-      outerPadding[i] = paddedKey[i] ^ opad;
-    }
-    
+    const schedule = this.getHmacSchedule(key);
+    const messageBytes = TEXT_ENCODER.encode(message);
+
     // 内部哈希: SHA-256(key ⊕ ipad || message)
-    const innerData = new Uint8Array(blockSize + messageBytes.length);
-    innerData.set(innerPadding);
-    innerData.set(messageBytes, blockSize);
-    const innerHash = this.sha256(innerData);
-    
+    SHA256_STATE.set(schedule.innerInit);
+    sha256Finalize(SHA256_STATE, messageBytes, 64, SHA256_INNER_OUT);
+
     // 外部哈希: SHA-256(key ⊕ opad || innerHash)
-    const outerData = new Uint8Array(blockSize + 32); // SHA-256输出32字节
-    outerData.set(outerPadding);
-    outerData.set(innerHash, blockSize);
-    const finalHash = this.sha256(outerData);
-    
-    // 转换为十六进制字符串
-    const hashArray = Array.from(finalHash);
-    const hashHex = hashArray.map(b => b.toString(16).padStart(2, '0')).join('');
-    
-    return hashHex;
+    SHA256_STATE.set(schedule.outerInit);
+    sha256Finalize(SHA256_STATE, SHA256_INNER_OUT, 64, SHA256_OUTER_OUT);
+
+    return bytesToHex(SHA256_OUTER_OUT);
   }
 
   /**
    * 计算 SHA-256 十六进制摘要
    */
   public sha256HexFromBytes(data: Uint8Array): string {
-    const hash = this.sha256(data);
-    return Array.from(hash).map(b => b.toString(16).padStart(2, '0')).join('');
+    this.sha256Into(data, SHA256_OUTER_OUT);
+    return bytesToHex(SHA256_OUTER_OUT);
   }
 
   /**
    * 计算字符串的 SHA-256 十六进制摘要
    */
   public sha256HexFromString(value: string): string {
-    return this.sha256HexFromBytes(new TextEncoder().encode(value));
+    return this.sha256HexFromBytes(TEXT_ENCODER.encode(value));
   }
 
   /**
    * 生成随机 nonce（32 字节十六进制）
    */
   public generateNonce(): string {
-    const bytes = new Uint8Array(16);
-    crypto.getRandomValues(bytes);
-    return Array.from(bytes).map(b => b.toString(16).padStart(2, '0')).join('');
+    crypto.getRandomValues(RANDOM_16);
+    return bytesToHex(RANDOM_16);
   }
 
   /**
@@ -243,14 +302,13 @@ export class AuthService {
       return crypto.randomUUID();
     }
     // 后备方案：使用 crypto.getRandomValues 生成 UUIDv4
-    const bytes = new Uint8Array(16);
-    crypto.getRandomValues(bytes);
+    crypto.getRandomValues(RANDOM_16);
     // 设置 UUIDv4 版本位 (version 4)
-    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    RANDOM_16[6] = (RANDOM_16[6] & 0x0f) | 0x40;
     // 设置变体位 (variant 1)
-    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    RANDOM_16[8] = (RANDOM_16[8] & 0x3f) | 0x80;
     // 转换为 UUID 字符串格式
-    const hex = Array.from(bytes).map(b => b.toString(16).padStart(2, '0')).join('');
+    const hex = bytesToHex(RANDOM_16);
     return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20, 32)}`;
   }
 
@@ -284,7 +342,13 @@ export class AuthService {
     if (password.startsWith('__STORED_PASSHASH__')) {
       return password.substring('__STORED_PASSHASH__'.length);
     }
-    return this.hmacSHA256('XXTouch', password);
+    if (this.cachedRawPassword === password) {
+      return this.cachedPasshash;
+    }
+    const derived = this.hmacSHA256('XXTouch', password);
+    this.cachedRawPassword = password;
+    this.cachedPasshash = derived;
+    return derived;
   }
 
   private buildHttpSignatureBase(ts: number, nonce: string, method: string, path: string, bodyHash: string): string {
@@ -430,6 +494,8 @@ export class AuthService {
       this.currentCredentials = credentials;
     } else {
       this.currentCredentials = null;
+      this.cachedRawPassword = null;
+      this.cachedPasshash = '';
     }
   }
 

@@ -2,8 +2,14 @@ package main
 
 import (
 	"os"
+	"runtime"
 	"sync"
 )
+
+type md5Result struct {
+	hash string
+	err  error
+}
 
 type md5CacheEntry struct {
 	size       int64
@@ -30,7 +36,17 @@ type fileMD5Cache struct {
 	entries    map[string]md5CacheEntry
 	pending    map[md5FileVersion]*pendingMD5
 	hashFile   func(string) (string, error)
+	hashSlots  chan struct{}
 	generation uint64
+}
+
+var md5FileWorkers = min(4, runtime.NumCPU())
+
+var md5Cache = fileMD5Cache{
+	entries:   make(map[string]md5CacheEntry),
+	pending:   make(map[md5FileVersion]*pendingMD5),
+	hashFile:  calculateFileMD5,
+	hashSlots: make(chan struct{}, md5FileWorkers),
 }
 
 func (cache *fileMD5Cache) get(filePath string, info os.FileInfo) (string, error) {
@@ -65,7 +81,13 @@ func (cache *fileMD5Cache) get(filePath string, info os.FileInfo) (string, error
 	cache.Unlock()
 
 	// 只合并相同文件版本的计算，磁盘读取期间不持有缓存锁，以免拖住其他文件。
+	if cache.hashSlots != nil {
+		cache.hashSlots <- struct{}{}
+	}
 	pending.hash, pending.err = cache.hashFile(filePath)
+	if cache.hashSlots != nil {
+		<-cache.hashSlots
+	}
 	cache.Lock()
 	// 后完成的旧版本计算不能覆盖已经缓存的新版本或上传结果。
 	if pending.err == nil && cache.entries[filePath].generation <= pending.generation {
@@ -81,6 +103,33 @@ func (cache *fileMD5Cache) get(filePath string, info os.FileInfo) (string, error
 	close(pending.done)
 	cache.Unlock()
 	return pending.hash, pending.err
+}
+
+func (cache *fileMD5Cache) getBatch(paths []string) []md5Result {
+	results := make([]md5Result, len(paths))
+	workers := min(md5FileWorkers, len(paths))
+	if workers <= 1 {
+		for i, path := range paths {
+			results[i].hash, results[i].err = cache.get(path, nil)
+		}
+		return results
+	}
+
+	jobs := make(chan int)
+	var wg sync.WaitGroup
+	for range workers {
+		wg.Go(func() {
+			for i := range jobs {
+				results[i].hash, results[i].err = cache.get(paths[i], nil)
+			}
+		})
+	}
+	for i := range paths {
+		jobs <- i
+	}
+	close(jobs)
+	wg.Wait()
+	return results
 }
 
 func (cache *fileMD5Cache) trimLocked(filePath string) {

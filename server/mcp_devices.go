@@ -8,7 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"sort"
+	"slices"
 	"strings"
 	"time"
 
@@ -48,7 +48,7 @@ func (d cloudDevice) request(ctx context.Context, method, path string, query fie
 		}
 		headers["Content-Type"] = "application/json"
 	}
-	resp, err := deviceHTTP(ctx, d.conn, d.udid, method, path, query, headers, raw)
+	resp, err := deviceHTTP(ctx, d.conn, d.udid, method, path, query, headers, raw, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -83,17 +83,21 @@ func (d cloudDevice) json(ctx context.Context, method, path string, body any) (a
 
 func deviceMCPOperations() []mcpOperation {
 	ops := []mcpOperation{{name: "backend_list_devices", category: "devices", description: "List connected cloud devices and their latest reported state.", schema: object(nil), readOnly: true, run: func(context.Context, toolArgs) (any, error) {
-		mu.RLock()
-		defer mu.RUnlock()
-		ids := make([]string, 0, len(deviceLinks))
-		for id := range deviceLinks {
-			ids = append(ids, id)
+		type deviceState struct {
+			udid                string
+			system, script, app any
 		}
-		sort.Strings(ids)
-		devices := make([]fields, 0, len(ids))
-		for _, id := range ids {
+		mu.RLock()
+		states := make([]deviceState, 0, len(deviceLinks))
+		for id := range deviceLinks {
 			state, _ := deviceTable[id].(map[string]any)
-			devices = append(devices, fields{"udid": id, "system": state["system"], "script": state["script"], "app": state["app"]})
+			states = append(states, deviceState{id, state["system"], state["script"], state["app"]})
+		}
+		mu.RUnlock()
+		slices.SortFunc(states, func(a, b deviceState) int { return strings.Compare(a.udid, b.udid) })
+		devices := make([]fields, 0, len(states))
+		for _, state := range states {
+			devices = append(devices, fields{"udid": state.udid, "system": state.system, "script": state.script, "app": state.app})
 		}
 		return fields{"devices": devices, "total": len(devices)}, nil
 	}}}
@@ -297,7 +301,7 @@ func captureMCPScreenshot(ctx context.Context, d cloudDevice, scale int, binaryT
 	defer stop()
 	reply, err := awaitDeviceReply(nativeCtx, d.conn, d.udid, id, websocketWrite{
 		messageType: websocket.TextMessage, payloads: [][]byte{payload},
-	})
+	}, nil)
 	if err == nil && reply.Error != "" {
 		err = errors.New(reply.Error)
 	}
@@ -328,9 +332,7 @@ func handleMCPSnapshotReply(conn *SafeConn, msg Message) {
 			}
 		}
 	}
-	internalHTTPBinMu.Lock()
-	defer internalHTTPBinMu.Unlock()
-	finalizeInternalHTTPBinRequestLocked(req, result)
+	finalizeInternalHTTPBinRequest(req, result)
 }
 
 const snippetWrapper = `local keyname, expiry = %q, sys.mtime()+%d

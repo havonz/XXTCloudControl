@@ -62,16 +62,16 @@ func TestScriptConfigValidationKeepsDistinctOverridesAndDefaults(t *testing.T) {
 		"a": shared, "b": shared, "c": other,
 	}
 	devices := []string{"a", "b", "default-1", "default-2", "c"}
-	if err := validateScriptRequestConfig(scriptPath, devices, index); err != nil {
+	if err := validateScriptRequestConfig(os.ReadFile, scriptPath, devices, index); err != nil {
 		t.Fatal(err)
 	}
 	other["mode"] = ""
-	if err := validateScriptRequestConfig(scriptPath, devices, index); err == nil {
+	if err := validateScriptRequestConfig(os.ReadFile, scriptPath, devices, index); err == nil {
 		t.Fatal("shared configurations hid a different group's invalid override")
 	}
 	other["mode"] = "other"
 	shared["mode"] = ""
-	if err := validateScriptRequestConfig(scriptPath, devices, index); err == nil {
+	if err := validateScriptRequestConfig(os.ReadFile, scriptPath, devices, index); err == nil {
 		t.Fatal("a previous request's valid configuration bypassed revalidation")
 	}
 	shared["mode"] = "shared"
@@ -79,7 +79,7 @@ func TestScriptConfigValidationKeepsDistinctOverridesAndDefaults(t *testing.T) {
 		"UI":[{"type":"Edit","caption":"mode","nonEmpty":true}],
 		"Config":{"mode":""}
 	}`)
-	if err := validateScriptRequestConfig(scriptPath, devices, index); err == nil {
+	if err := validateScriptRequestConfig(os.ReadFile, scriptPath, devices, index); err == nil {
 		t.Fatal("group overrides hid invalid defaults on ungrouped devices")
 	}
 }

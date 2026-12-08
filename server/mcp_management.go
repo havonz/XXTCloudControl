@@ -29,6 +29,16 @@ type mcpDistributionSource struct {
 	path    string
 	targets map[string]*SafeConn
 	fileMD5 map[string]string
+	offline *mcpOfflineSource
+}
+
+type mcpOfflineSource struct {
+	root        *os.Root
+	name        string
+	isDir       bool
+	hasMainJSON bool
+	fileCount   int
+	size        int64
 }
 
 func managedRoot(category string) (*os.Root, error) {
@@ -78,7 +88,30 @@ func stageMCPSource(ctx context.Context, root *os.Root, name string) (dir string
 	}()
 	source.path = filepath.Join(dir, "source")
 	source.fileMD5 = make(map[string]string)
-	err = fs.WalkDir(root.FS(), filepath.ToSlash(name), func(p string, d fs.DirEntry, err error) error {
+	err = walkMCPSource(ctx, root, name, func(rel string, in *os.File, info os.FileInfo) error {
+		dest := filepath.Join(source.path, rel)
+		if in == nil {
+			return os.Mkdir(dest, 0700)
+		}
+		out, err := os.OpenFile(dest, os.O_CREATE|os.O_EXCL|os.O_RDWR, 0600)
+		if err != nil {
+			return err
+		}
+		digest, copyErr := copyMCPFileSnapshot(in, out, info.Size())
+		if err := errors.Join(copyErr, out.Close()); err != nil {
+			return err
+		}
+		if digest != "" {
+			source.fileMD5[dest] = digest
+		}
+		return nil
+	})
+	ok = err == nil
+	return
+}
+
+func walkMCPSource(ctx context.Context, root *os.Root, name string, visit func(rel string, file *os.File, info os.FileInfo) error) error {
+	return fs.WalkDir(root.FS(), filepath.ToSlash(name), func(p string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}
@@ -89,9 +122,8 @@ func stageMCPSource(ctx context.Context, root *os.Root, name string) (dir string
 		if err != nil {
 			return err
 		}
-		dest := filepath.Join(source.path, rel)
 		if d.IsDir() {
-			return os.Mkdir(dest, 0700)
+			return visit(rel, nil, nil)
 		}
 		if d.Type()&fs.ModeSymlink != 0 {
 			info, e := root.Stat(filepath.FromSlash(p))
@@ -116,21 +148,58 @@ func stageMCPSource(ctx context.Context, root *os.Root, name string) (dir string
 		if err != nil {
 			return err
 		}
-		out, err := os.OpenFile(dest, os.O_CREATE|os.O_EXCL|os.O_RDWR, 0600)
-		if err != nil {
-			return err
+		return visit(rel, in, info)
+	})
+}
+
+func inspectOfflineMCPSource(ctx context.Context, root *os.Root, name string) (*mcpOfflineSource, error) {
+	source := &mcpOfflineSource{root: root, name: name}
+	mainJSON := filepath.Join("lua", "scripts", "main.json")
+	// 保留源文件验证和脚本文件数量，不必读取要分发的内容或创建中转副本。
+	err := walkMCPSource(ctx, root, name, func(rel string, file *os.File, info os.FileInfo) error {
+		if rel == "." {
+			source.isDir = file == nil
+			if !source.isDir {
+				source.size = info.Size()
+			}
 		}
-		digest, copyErr := copyMCPFileSnapshot(in, out, info.Size())
-		if err := errors.Join(copyErr, out.Close()); err != nil {
-			return err
+		if file != nil {
+			source.fileCount++
 		}
-		if digest != "" {
-			source.fileMD5[dest] = digest
+		if rel == mainJSON {
+			source.hasMainJSON = true
 		}
 		return nil
 	})
-	ok = err == nil
-	return
+	return source, err
+}
+
+func respondOfflineMCPScript(c *gin.Context, req scriptSendRequest, run bool) bool {
+	staged, _ := c.Request.Context().Value(mcpStageKey{}).(mcpDistributionSource)
+	if staged.offline == nil {
+		return false
+	}
+	resolved, err := resolveScriptPath(req.Name)
+	if err != nil {
+		jsonError(c, http.StatusBadRequest, err.Error())
+		return true
+	}
+	if staged.offline.hasMainJSON {
+		configIndex := buildDeviceScriptConfigIndex(resolved.normalizedName, req.SelectedGroups)
+		if err := validateScriptRequestConfig(staged.offline.root.ReadFile, staged.offline.name, req.Devices, configIndex); err != nil {
+			jsonError(c, http.StatusBadRequest, err.Error())
+			return true
+		}
+	}
+	results := make(map[string]string, len(req.Devices))
+	for _, id := range req.Devices {
+		results[id] = "offline"
+		if run {
+			broadcastDeviceMessage(id, "device.script.start_not_connected", nil)
+		}
+	}
+	c.JSON(http.StatusOK, gin.H{"success": true, "files_sent": staged.offline.fileCount, "results": results})
+	return true
 }
 
 func copyMCPFileSnapshot(in, out *os.File, size int64) (string, error) {
@@ -150,7 +219,7 @@ func copyMCPFileSnapshot(in, out *os.File, size int64) (string, error) {
 		}
 	}
 	n, err := io.Copy(writer, reader)
-	if err != nil || (n > 0 && n < scriptLargeFileThreshold) {
+	if err != nil || n < scriptLargeFileThreshold {
 		return "", err
 	}
 	if size < scriptLargeFileThreshold && n >= scriptLargeFileThreshold {
@@ -314,17 +383,11 @@ func managementMCPOperations() []mcpOperation {
 			}
 			switch spec.name {
 			case "list":
-				entries, e := fs.ReadDir(root.FS(), filepath.ToSlash(name))
+				entries, e := readMCPDirectorySnapshot(root, name)
 				if e != nil {
 					return nil, e
 				}
-				start := min(len(entries), a.number("offset", 0))
-				end := min(len(entries), start+a.number("limit", 100))
-				list := make([]fields, 0, end-start)
-				for _, v := range entries[start:end] {
-					list = append(list, fields{"name": v.Name(), "directory": v.IsDir(), "symlink": v.Type()&fs.ModeSymlink != 0})
-				}
-				return fields{"entries": list, "nextOffset": end, "hasMore": end < len(entries)}, nil
+				return mcpDirectoryPage(entries, a.number("offset", 0), a.number("limit", 100)), nil
 			case "read":
 				f, e := root.Open(name)
 				if e != nil {
@@ -358,17 +421,21 @@ func managementMCPOperations() []mcpOperation {
 						return nil, err
 					}
 				}
+				defer invalidateManagedDirectorySnapshots()
 				_, _, err = writeManagedFile(ctx, root, name, bytes.NewReader(b), int64(len(b)))
 				return nil, err
 			case "mkdir":
+				defer invalidateManagedDirectorySnapshots()
 				return nil, root.MkdirAll(name, 0755)
 			case "rename":
 				dest, e := managedName(a.str("destination"), false)
 				if e != nil {
 					return nil, e
 				}
+				defer invalidateManagedDirectorySnapshots()
 				return nil, root.Rename(name, dest)
 			case "delete":
+				defer invalidateManagedDirectorySnapshots()
 				return nil, root.RemoveAll(name)
 			}
 			panic("unknown file operation")
@@ -438,6 +505,7 @@ func managementMCPOperations() []mcpOperation {
 			if e != nil {
 				return nil, e
 			}
+			defer invalidateManagedDirectorySnapshots()
 			_, _, e = writeManagedFile(ctx, r, path, bytes.NewReader(b), int64(len(b)))
 			return nil, e
 		})
@@ -521,17 +589,26 @@ func managementMCPOperations() []mcpOperation {
 			}
 			defer root.Close()
 			targets := snapshotDeviceConns(ctx, ids)
-			dir, source, err := stageMCPSource(ctx, root, name)
-			if err != nil {
-				return nil, err
-			}
-			defer func() {
-				if len(source.fileMD5) > 0 {
-					time.AfterFunc(transferTokenTTLForTimeout(defaultTransferTimeoutSec)+time.Minute, func() { os.RemoveAll(dir) })
-				} else {
-					os.RemoveAll(dir)
+			var source mcpDistributionSource
+			if len(targets) == 0 {
+				source.offline, err = inspectOfflineMCPSource(ctx, root, name)
+				if err != nil {
+					return nil, err
 				}
-			}()
+			} else {
+				var dir string
+				dir, source, err = stageMCPSource(ctx, root, name)
+				if err != nil {
+					return nil, err
+				}
+				defer func() {
+					if len(source.fileMD5) > 0 {
+						time.AfterFunc(transferTokenTTLForTimeout(defaultTransferTimeoutSec)+time.Minute, func() { os.RemoveAll(dir) })
+					} else {
+						os.RemoveAll(dir)
+					}
+				}()
+			}
 			info, _ := ctx.Value(mcpContextKey{}).(mcpRequestInfo)
 			if info.deviceBaseURL == "" {
 				return nil, errors.New("missing device-reachable cloud URL")

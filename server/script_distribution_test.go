@@ -13,6 +13,70 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
+func TestEmptyScriptFileIsSentInlineWithoutFetch(t *testing.T) {
+	const deviceID = "device-http-bin"
+	for _, test := range []struct {
+		name    string
+		handler func(*gin.Context)
+		starts  bool
+	}{
+		{name: "send", handler: scriptsSendHandler},
+		{name: "send-and-start", handler: scriptsSendAndStartHandler, starts: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			dataDir := setupTempTransferCleanupTest(t)
+			if err := os.WriteFile(filepath.Join(dataDir, "scripts", "empty.lua"), nil, 0600); err != nil {
+				t.Fatal(err)
+			}
+			writes := make(chan recordedWebSocketWrite, 4)
+			conn := &SafeConn{writeMessageHook: func(typ int, payload []byte) error {
+				writes <- recordedWebSocketWrite{messageType: typ, data: payload}
+				return nil
+			}}
+			setupHTTPBinProxyTestState(t, nil, conn)
+			t.Cleanup(func() {
+				_ = conn.Close()
+				clearScriptStartSession(deviceID)
+			})
+			response := performJSONHandlerRequest(t, http.MethodPost, "/api/scripts/"+test.name, map[string]any{
+				"devices": []string{deviceID}, "name": "empty.lua",
+			}, test.handler)
+			var result struct {
+				FilesSent int               `json:"files_sent"`
+				Results   map[string]string `json:"results"`
+			}
+			if err := json.Unmarshal(response.Body.Bytes(), &result); err != nil || response.Code != http.StatusOK || result.FilesSent != 1 || result.Results[deviceID] != "queued" {
+				t.Fatalf("unexpected distribution response: %d %s", response.Code, response.Body)
+			}
+			var message Message
+			if err := json.Unmarshal(receiveWebSocketWrite(t, writes).data, &message); err != nil || message.Type != "file/put" {
+				t.Fatalf("empty script was not sent inline: %+v, %v", message, err)
+			}
+			if body := message.Body.(map[string]interface{}); body["path"] != "lua/scripts/empty.lua" || body["data"] != "" {
+				t.Fatalf("unexpected file/put payload: %v", body)
+			}
+			if hasPendingScriptStart(deviceID) {
+				t.Fatal("empty script waited for a fetch ACK")
+			}
+			transferTokensMu.RLock()
+			tokenCount := len(transferTokens)
+			transferTokensMu.RUnlock()
+			if tokenCount != 0 {
+				t.Fatalf("empty script created %d HTTP transfer tokens", tokenCount)
+			}
+			if test.starts {
+				if err := json.Unmarshal(receiveWebSocketWrite(t, writes).data, &message); err != nil || message.Type != "script/run" {
+					t.Fatalf("no run command followed the inline file: %+v, %v", message, err)
+				}
+				waitForWebSocketCondition(t, func() bool {
+					_, active := scriptStartStateForTest(deviceID)
+					return !active
+				})
+			}
+		})
+	}
+}
+
 func TestScriptDistributionPreservesConfigurationAndTransferBeforeStart(t *testing.T) {
 	for _, test := range []struct {
 		name    string
