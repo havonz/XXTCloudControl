@@ -54,6 +54,7 @@
 
 .toolbar {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 8px;
 }
@@ -82,12 +83,17 @@
   transition: all 0.15s ease;
 }
 
-.button:hover {
+.button:enabled:hover {
   background: var(--btn-glass-hover);
 }
 
-.button:active {
+.button:enabled:active {
   transform: scale(0.98);
+}
+
+.button:disabled {
+  cursor: default;
+  opacity: 0.55;
 }
 
 .buttonPrimary {

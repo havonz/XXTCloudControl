@@ -779,6 +779,9 @@
     "validation_regex_mismatch": "Format non valide"
   },
   "log": {
+    "copy_all": "Tout copier",
+    "copied": "Journaux copiés",
+    "copy_failed": "Impossible de copier les journaux",
     "title": "Journaux en direct – {name}",
     "clear": "Effacer",
     "auto_scroll": "Défilement automatique",

@@ -656,6 +656,9 @@
     "validation_regex_mismatch": "잘못된 형식"
   },
   "log": {
+    "copy_all": "모두 복사",
+    "copied": "로그를 복사했습니다",
+    "copy_failed": "로그를 복사하지 못했습니다",
     "title": "실시간 로그 - {name}",
     "clear": "지우기",
     "auto_scroll": "자동 스크롤",

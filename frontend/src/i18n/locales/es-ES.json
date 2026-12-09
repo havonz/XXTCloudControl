@@ -779,6 +779,9 @@
     "validation_regex_mismatch": "Formato no válido"
   },
   "log": {
+    "copy_all": "Copiar todo",
+    "copied": "Registros copiados",
+    "copy_failed": "No se pudieron copiar los registros",
     "title": "Registros en directo - {name}",
     "clear": "Borrar",
     "auto_scroll": "Desplazamiento automático",

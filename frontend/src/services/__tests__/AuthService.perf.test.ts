@@ -80,6 +80,33 @@ describe('AuthService SHA-256 & HMAC-SHA256 正确性与复用缓存', () => {
     expect(httpSig).toBe(expectedHttpSig);
   });
 
+  it('同一会话可以复用签名缓存，切换服务端或结束认证时清除缓存', () => {
+    const credentials = { server: 'first.example.test', port: '443', password: 'fixture-password' };
+    const passhash = nodeHmacSha256('XXTouch', credentials.password);
+    const cache = auth['hmacScheduleCache'];
+
+    auth.setAuthenticated(true, credentials);
+    const sign = () => auth.generateMessageSignature(credentials.password, 1, 'nonce', 'control/command', '');
+    const expected = sign();
+    const schedule = cache.get(passhash);
+    expect(schedule).toBeDefined();
+
+    auth.setAuthenticated(true, { ...credentials });
+    expect(sign()).toBe(expected);
+    expect(cache.get(passhash)).toBe(schedule);
+
+    auth.setAuthenticated(true, { ...credentials, server: 'second.example.test' });
+    expect(cache.size).toBe(0);
+    expect(auth['cachedRawPassword']).toBeNull();
+    expect(sign()).toBe(expected);
+    expect(cache.get(passhash)).toBeDefined();
+
+    auth.setAuthenticated(false);
+    expect(cache.size).toBe(0);
+    expect(auth['cachedRawPassword']).toBeNull();
+    expect(auth['cachedPasshash']).toBe('');
+  });
+
   it('高频控制帧签名可稳定高速执行', () => {
     const start = performance.now();
     for (let i = 0; i < 2000; i++) {

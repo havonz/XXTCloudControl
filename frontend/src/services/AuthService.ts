@@ -489,14 +489,16 @@ export class AuthService {
    * 设置认证状态
    */
   setAuthenticated(authenticated: boolean, credentials?: LoginCredentials) {
-    this.isAuthenticated = authenticated;
-    if (authenticated && credentials) {
-      this.currentCredentials = credentials;
-    } else {
-      this.currentCredentials = null;
+    const nextCredentials = authenticated ? credentials ?? null : null;
+    const previous = this.currentCredentials;
+    if (!nextCredentials || !previous || previous.server !== nextCredentials.server ||
+        previous.port !== nextCredentials.port || previous.password !== nextCredentials.password) {
+      this.hmacScheduleCache.clear();
       this.cachedRawPassword = null;
       this.cachedPasshash = '';
     }
+    this.isAuthenticated = authenticated;
+    this.currentCredentials = nextCredentials;
   }
 
   /**

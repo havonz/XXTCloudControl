@@ -776,6 +776,9 @@
     "validation_regex_mismatch": "Ungültiges Format"
   },
   "log": {
+    "copy_all": "Alles kopieren",
+    "copied": "Protokoll kopiert",
+    "copy_failed": "Protokoll konnte nicht kopiert werden",
     "title": "Echtzeitprotokolle – {name}",
     "clear": "Leeren",
     "auto_scroll": "Automatisch scrollen",

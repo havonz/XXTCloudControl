@@ -181,6 +181,41 @@ func TestMCPAllOfflineDistributionSkipsStaging(t *testing.T) {
 	if err == nil || result.(fields)["errorCode"] == nil {
 		t.Fatalf("offline dispatch did not validate main.json: %v, %v", result, err)
 	}
+
+	for _, blocked := range []string{"lua", "lua/scripts"} {
+		t.Run(blocked+" is a file", func(t *testing.T) {
+			name := "blocked-" + filepath.Base(blocked)
+			path := filepath.Join(dataDir, "scripts", name, filepath.FromSlash(blocked))
+			if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(path, nil, 0600); err != nil {
+				t.Fatal(err)
+			}
+			// Windows 的文件 API 也可能把被普通文件阻断的配置路径报告为不存在。
+			wantErr := validateScriptRequestConfig(os.ReadFile, filepath.Join(dataDir, "scripts", name), nil, nil)
+			for _, tool := range []string{"device_upload_script", "device_send_script_and_run"} {
+				result, err := ops[tool].run(ctx, toolArgs{"deviceIds": ids, "sourcePath": name})
+				if (err == nil) != (wantErr == nil) {
+					t.Fatalf("%s config validation differs from normal distribution: %v, %v (want error: %v)", tool, result, err, wantErr)
+				}
+			}
+		})
+	}
+	t.Run("directory symlink is omitted from the bundle", func(t *testing.T) {
+		linkedBundle := filepath.Join(dataDir, "scripts", "linked-bundle")
+		if err := os.Mkdir(linkedBundle, 0700); err != nil {
+			t.Fatal(err)
+		}
+		// 目标含无效 main.json，暂存脚本不会包含链接目录下的内容。
+		if err := os.Symlink(filepath.Join("..", "bundle", "lua"), filepath.Join(linkedBundle, "lua")); err != nil {
+			t.Skipf("directory symlink unavailable: %v", err)
+		}
+		result, err := ops["device_upload_script"].run(ctx, toolArgs{"deviceIds": ids, "sourcePath": "linked-bundle"})
+		if err != nil || result.(fields)["files_sent"] != float64(0) {
+			t.Fatalf("offline dispatch included a linked directory: %v, %v", result, err)
+		}
+	})
 }
 
 func TestMCPDistributionPreservesSnapshotAndLegacyCompletion(t *testing.T) {

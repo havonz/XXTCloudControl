@@ -656,6 +656,9 @@
     "validation_regex_mismatch": "形式が正しくありません"
   },
   "log": {
+    "copy_all": "すべてコピー",
+    "copied": "ログをコピーしました",
+    "copy_failed": "ログをコピーできませんでした",
     "title": "ライブログ - {name}",
     "clear": "クリア",
     "auto_scroll": "自動スクロール",

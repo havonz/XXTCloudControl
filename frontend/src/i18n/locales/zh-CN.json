@@ -656,6 +656,9 @@
     "validation_regex_mismatch": "格式不正确"
   },
   "log": {
+    "copy_all": "复制全部",
+    "copied": "已复制日志",
+    "copy_failed": "复制日志失败",
     "title": "实时日志 - {name}",
     "clear": "清空",
     "auto_scroll": "自动滚动",

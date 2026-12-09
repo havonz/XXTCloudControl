@@ -33,12 +33,11 @@ type mcpDistributionSource struct {
 }
 
 type mcpOfflineSource struct {
-	root        *os.Root
-	name        string
-	isDir       bool
-	hasMainJSON bool
-	fileCount   int
-	size        int64
+	root      *os.Root
+	name      string
+	isDir     bool
+	fileCount int
+	size      int64
 }
 
 func managedRoot(category string) (*os.Root, error) {
@@ -154,7 +153,6 @@ func walkMCPSource(ctx context.Context, root *os.Root, name string, visit func(r
 
 func inspectOfflineMCPSource(ctx context.Context, root *os.Root, name string) (*mcpOfflineSource, error) {
 	source := &mcpOfflineSource{root: root, name: name}
-	mainJSON := filepath.Join("lua", "scripts", "main.json")
 	// 保留源文件验证和脚本文件数量，不必读取要分发的内容或创建中转副本。
 	err := walkMCPSource(ctx, root, name, func(rel string, file *os.File, info os.FileInfo) error {
 		if rel == "." {
@@ -166,12 +164,30 @@ func inspectOfflineMCPSource(ctx context.Context, root *os.Root, name string) (*
 		if file != nil {
 			source.fileCount++
 		}
-		if rel == mainJSON {
-			source.hasMainJSON = true
-		}
 		return nil
 	})
 	return source, err
+}
+
+func (source *mcpOfflineSource) readScriptConfig(path string) ([]byte, error) {
+	configDir := filepath.Dir(path)
+	for _, entry := range []string{filepath.Dir(configDir), configDir, path} {
+		info, err := source.root.Lstat(entry)
+		if err != nil {
+			return nil, err
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			target, err := source.root.Stat(entry)
+			if err != nil {
+				return nil, err
+			}
+			// 暂存副本忽略目录链接，全离线校验也按缺少该路径处理。
+			if target.IsDir() {
+				return nil, fs.ErrNotExist
+			}
+		}
+	}
+	return source.root.ReadFile(path)
 }
 
 func respondOfflineMCPScript(c *gin.Context, req scriptSendRequest, run bool) bool {
@@ -184,9 +200,9 @@ func respondOfflineMCPScript(c *gin.Context, req scriptSendRequest, run bool) bo
 		jsonError(c, http.StatusBadRequest, err.Error())
 		return true
 	}
-	if staged.offline.hasMainJSON {
+	if staged.offline.isDir {
 		configIndex := buildDeviceScriptConfigIndex(resolved.normalizedName, req.SelectedGroups)
-		if err := validateScriptRequestConfig(staged.offline.root.ReadFile, staged.offline.name, req.Devices, configIndex); err != nil {
+		if err := validateScriptRequestConfig(staged.offline.readScriptConfig, staged.offline.name, req.Devices, configIndex); err != nil {
 			jsonError(c, http.StatusBadRequest, err.Error())
 			return true
 		}

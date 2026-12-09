@@ -656,6 +656,9 @@
     "validation_regex_mismatch": "格式無效"
   },
   "log": {
+    "copy_all": "複製全部",
+    "copied": "已複製日誌",
+    "copy_failed": "無法複製日誌",
     "title": "即時記錄 - {name}",
     "clear": "清除",
     "auto_scroll": "自動捲動",

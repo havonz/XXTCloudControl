@@ -779,6 +779,9 @@
     "validation_regex_mismatch": "Định dạng không hợp lệ"
   },
   "log": {
+    "copy_all": "Sao chép tất cả",
+    "copied": "Đã sao chép nhật ký",
+    "copy_failed": "Không thể sao chép nhật ký",
     "title": "Nhật ký trực tiếp - {name}",
     "clear": "Xóa",
     "auto_scroll": "Cuộn tự động",

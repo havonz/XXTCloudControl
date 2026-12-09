@@ -1,8 +1,10 @@
-import { Component, Index, Show, createEffect, createMemo, createSignal, onCleanup } from 'solid-js';
+import { Component, Index, Show, createEffect, createMemo, createSignal, onCleanup, untrack } from 'solid-js';
 import { Device } from '../services/AuthService';
 import { WebSocketService } from '../services/WebSocketService';
 import { IconXmark } from '../icons';
 import { useI18n } from '../i18n';
+import { copyClipboardText } from '../utils/clipboard';
+import { useToast } from './ToastContext';
 import styles from './LogStreamModal.module.css';
 
 interface LogStreamModalProps {
@@ -23,16 +25,15 @@ const FALLBACK_VIEWPORT_HEIGHT = LOG_LINE_HEIGHT * 40;
 
 const LogStreamModal: Component<LogStreamModalProps> = (props) => {
   const { t } = useI18n();
+  const toast = useToast();
   const [paused, setPaused] = createSignal(false);
   const [autoScroll, setAutoScroll] = createSignal(true);
   const [statusKey, setStatusKey] = createSignal('log.status_not_connected');
-  const [lineCount, setLineCount] = createSignal(0);
   const [logRevision, setLogRevision] = createSignal(0);
   const [scrollTop, setScrollTop] = createSignal(0);
   const [viewportHeight, setViewportHeight] = createSignal(0);
+  const [logViewport, setLogViewport] = createSignal<HTMLDivElement>();
 
-  let logViewportRef: HTMLDivElement | undefined;
-  let viewportResizeObserver: ResizeObserver | null = null;
   let logLines: string[] = [];
   let lineHead = 0;
   let totalLogLength = 0;
@@ -41,21 +42,10 @@ const LogStreamModal: Component<LogStreamModalProps> = (props) => {
   let scrollFrameId: number | null = null;
 
   const activeLineCount = () => logLines.length - lineHead;
-
-  const syncScrollTopImmediate = (nextTop: number) => {
-    setScrollTop(Math.max(0, nextTop));
-  };
-
-  const scrollToBottom = () => {
-    if (!logViewportRef) {
-      return;
-    }
-
-    const totalHeight = activeLineCount() * LOG_LINE_HEIGHT;
-    const targetTop = Math.max(0, totalHeight - (logViewportRef.clientHeight || 0));
-    logViewportRef.scrollTop = targetTop;
-    syncScrollTopImmediate(targetTop);
-  };
+  const lineCount = createMemo(() => {
+    logRevision();
+    return activeLineCount();
+  });
 
   const cancelScheduledFlush = () => {
     if (flushFrameId !== null) {
@@ -68,23 +58,18 @@ const LogStreamModal: Component<LogStreamModalProps> = (props) => {
     }
   };
 
-  const detachViewportObserver = () => {
-    viewportResizeObserver?.disconnect();
-    viewportResizeObserver = null;
-  };
-
   const resetLogState = () => {
     cancelScheduledFlush();
     logLines = [];
     lineHead = 0;
     totalLogLength = 0;
     pendingLogBuffer = '';
-    setLineCount(0);
-    setLogRevision(v => v + 1);
-    if (logViewportRef) {
-      logViewportRef.scrollTop = 0;
+    const viewport = untrack(logViewport);
+    if (viewport) {
+      viewport.scrollTop = 0;
     }
     setScrollTop(0);
+    setLogRevision(v => v + 1);
   };
 
   const trimLogsIfNeeded = () => {
@@ -138,13 +123,7 @@ const LogStreamModal: Component<LogStreamModalProps> = (props) => {
     pushChunkLines(nextChunk);
     trimLogsIfNeeded();
 
-    const count = activeLineCount();
-    setLineCount(count);
     setLogRevision(v => v + 1);
-
-    if (autoScroll()) {
-      scrollToBottom();
-    }
   };
 
   const scheduleFlush = () => {
@@ -172,7 +151,10 @@ const LogStreamModal: Component<LogStreamModalProps> = (props) => {
     const effectiveHeight = viewportHeight() > 0 ? viewportHeight() : FALLBACK_VIEWPORT_HEIGHT;
     const currentTop = scrollTop();
     const visibleRows = Math.ceil(effectiveHeight / LOG_LINE_HEIGHT);
-    const start = Math.max(0, Math.floor(currentTop / LOG_LINE_HEIGHT) - LOG_OVERSCAN);
+    const start = Math.min(
+      Math.max(0, Math.floor(currentTop / LOG_LINE_HEIGHT) - LOG_OVERSCAN),
+      Math.max(0, total - visibleRows),
+    );
     const end = Math.min(total, start + visibleRows + LOG_OVERSCAN * 2);
     return { start, end };
   });
@@ -188,13 +170,14 @@ const LogStreamModal: Component<LogStreamModalProps> = (props) => {
   });
 
   const handleViewportScroll = () => {
-    if (!logViewportRef || scrollFrameId !== null) {
+    if (scrollFrameId !== null) {
       return;
     }
     scrollFrameId = requestAnimationFrame(() => {
       scrollFrameId = null;
-      if (logViewportRef) {
-        syncScrollTopImmediate(logViewportRef.scrollTop);
+      const viewport = logViewport();
+      if (viewport) {
+        setScrollTop(Math.max(0, viewport.scrollTop));
       }
     });
   };
@@ -220,24 +203,38 @@ const LogStreamModal: Component<LogStreamModalProps> = (props) => {
     onCleanup(() => {
       unsubscribe();
       cancelScheduledFlush();
-      detachViewportObserver();
       setStatusKey('log.status_disconnected');
     });
   });
 
   createEffect(() => {
-    if (!props.isOpen || !autoScroll() || !logViewportRef) {
+    if (!props.isOpen) {
+      setLogViewport(undefined);
       return;
     }
+    const viewport = logViewport();
+    if (!viewport) return;
 
-    lineCount();
-    scrollToBottom();
+    const measureViewport = () => setViewportHeight(viewport.clientHeight);
+    measureViewport();
+    if (typeof ResizeObserver === 'undefined') return;
+    const observer = new ResizeObserver(measureViewport);
+    observer.observe(viewport);
+    onCleanup(() => observer.disconnect());
   });
 
-  onCleanup(() => {
-    cancelScheduledFlush();
-    detachViewportObserver();
+  createEffect(() => {
+    const viewport = logViewport();
+    if (!props.isOpen || !autoScroll() || !viewport) return;
+
+    // 在日志画布更新后测量，浏览器会把内边距和滚动条计入实际范围。
+    logRevision();
+    viewportHeight();
+    viewport.scrollTop = Math.max(0, viewport.scrollHeight - viewport.clientHeight);
+    setScrollTop(viewport.scrollTop);
   });
+
+  onCleanup(cancelScheduledFlush);
 
   const handleTogglePause = () => {
     setPaused((prev) => {
@@ -247,20 +244,18 @@ const LogStreamModal: Component<LogStreamModalProps> = (props) => {
     });
   };
 
-  const attachViewportRef = (el: HTMLDivElement) => {
-    detachViewportObserver();
-    logViewportRef = el;
-    setViewportHeight(el.clientHeight);
-    if (typeof ResizeObserver !== 'undefined') {
-      viewportResizeObserver = new ResizeObserver(() => {
-        if (logViewportRef) {
-          setViewportHeight(logViewportRef.clientHeight);
-        }
-      });
-      viewportResizeObserver.observe(el);
+  const handleCopy = async () => {
+    if (flushFrameId !== null) {
+      cancelAnimationFrame(flushFrameId);
+      flushPendingLogs();
     }
-    if (autoScroll()) {
-      scrollToBottom();
+    if (activeLineCount() === 0) return;
+
+    try {
+      await copyClipboardText(`${logLines.slice(lineHead).join('\n')}\n`);
+      toast.showSuccess(t('log.copied'));
+    } catch {
+      toast.showError(t('log.copy_failed'));
     }
   };
 
@@ -284,6 +279,7 @@ const LogStreamModal: Component<LogStreamModalProps> = (props) => {
                 {paused() ? t('log.resume') : t('log.pause')}
               </button>
               <button class={styles.button} onClick={resetLogState}>{t('log.clear')}</button>
+              <button class={styles.button} onClick={handleCopy} disabled={lineCount() === 0}>{t('log.copy_all')}</button>
               <div class={styles.flexSpacer} />
               <label class={styles.autoScrollLabel}>
                 <input
@@ -296,7 +292,7 @@ const LogStreamModal: Component<LogStreamModalProps> = (props) => {
               </label>
             </div>
             <div
-              ref={attachViewportRef}
+              ref={setLogViewport}
               class={styles.logArea}
               role="log"
               aria-live="off"

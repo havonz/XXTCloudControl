@@ -6,30 +6,39 @@ import { I18nProvider } from '../../i18n';
 import type { Device } from '../../services/AuthService';
 import type { WebSocketService } from '../../services/WebSocketService';
 import LogStreamModal from '../LogStreamModal';
+import { ToastProvider } from '../ToastContext';
 
 describe('LogStreamModal 虚拟行渲染与环形缓冲', () => {
-  let rafQueue: FrameRequestCallback[] = [];
+  let rafQueue: Array<FrameRequestCallback | undefined> = [];
+  let notifyResize: (() => void) | undefined;
 
   beforeEach(() => {
     rafQueue = [];
+    notifyResize = undefined;
     vi.stubGlobal('requestAnimationFrame', (cb: FrameRequestCallback) => {
       rafQueue.push(cb);
       return rafQueue.length;
     });
-    vi.stubGlobal('cancelAnimationFrame', vi.fn());
+    vi.stubGlobal('cancelAnimationFrame', (id: number) => { delete rafQueue[id - 1]; });
+    vi.stubGlobal('ResizeObserver', class {
+      constructor(callback: () => void) { notifyResize = callback; }
+      observe() {}
+      disconnect() { notifyResize = undefined; }
+    });
   });
 
   afterEach(() => {
+    vi.restoreAllMocks();
     vi.unstubAllGlobals();
     document.body.innerHTML = '';
   });
 
   const flushRaf = () => {
     const pending = rafQueue.splice(0, rafQueue.length);
-    for (const cb of pending) cb(performance.now());
+    for (const cb of pending) cb?.(performance.now());
   };
 
-  it('高吞吐 5,000 行日志仅挂载视口窗口内的少量 DOM 节点，并支持暂停与清空', () => {
+  it('高吞吐日志只渲染视口附近的行，仍可滚到底部并复制整个缓冲区', async () => {
     let listener: ((chunk: string) => void) | null = null;
     const unsubscribe = vi.fn();
     const wsMock = {
@@ -42,22 +51,31 @@ describe('LogStreamModal 虚拟行渲染与环形缓冲', () => {
     const host = document.createElement('div');
     document.body.appendChild(host);
     const device: Device = { udid: 'udid-1', system: { name: 'iPhone-001' } };
+    const clipboard = vi.spyOn(navigator.clipboard, 'writeText').mockResolvedValue();
 
     const dispose = render(() => (
       <I18nProvider defaultLocale="zh-CN">
-        <LogStreamModal
-          isOpen={true}
-          device={device}
-          onClose={() => {}}
-          webSocketService={wsMock}
-        />
+        <ToastProvider>
+          <LogStreamModal
+            isOpen={true}
+            device={device}
+            onClose={() => {}}
+            webSocketService={wsMock}
+          />
+        </ToastProvider>
       </I18nProvider>
     ), host);
 
     try {
       const viewport = host.querySelector('[role="log"]') as HTMLDivElement;
       expect(viewport).toBeTruthy();
-      Object.defineProperty(viewport, 'clientHeight', { configurable: true, value: 360 });
+      const canvas = viewport.firstElementChild as HTMLDivElement;
+      let height = 360;
+      Object.defineProperties(viewport, {
+        clientHeight: { get: () => height },
+        scrollHeight: { get: () => Math.max(height, parseInt(canvas.style.height, 10) + 24) },
+      });
+      notifyResize!();
 
       const bulk = Array.from({ length: 5000 }, (_, i) => `line-${i + 1}`).join('\n') + '\n';
       listener!(bulk);
@@ -67,10 +85,30 @@ describe('LogStreamModal 虚拟行渲染与环形缓冲', () => {
       expect(renderedLines.length).toBeGreaterThan(0);
       expect(renderedLines.length).toBeLessThan(120);
       expect(viewport.textContent).toContain('line-5000');
-      expect(viewport.textContent).not.toContain('line-1\n');
+      expect(renderedLines[0].textContent).not.toBe('line-1');
+      expect(viewport.scrollTop).toBe(5000 * 18 + 24 - height);
+
+      height = 250;
+      notifyResize!();
+      expect(viewport.scrollTop).toBe(5000 * 18 + 24 - height);
+
+      const autoScroll = host.querySelector('input[type="checkbox"]') as HTMLInputElement;
+      autoScroll.click();
+      viewport.scrollTop = 0;
+      viewport.dispatchEvent(new Event('scroll'));
+
+      const buttons = [...host.querySelectorAll('button')];
+      const copyBtn = buttons.find(b => b.textContent === '复制全部')!;
+      listener!('queued-line\n');
+      copyBtn.click();
+      await Promise.resolve();
+      flushRaf();
+      expect(clipboard).toHaveBeenCalledExactlyOnceWith(`${bulk}queued-line\n`);
+      expect(viewport.scrollTop).toBe(0);
+      autoScroll.click();
+      expect(viewport.scrollTop).toBe(5001 * 18 + 24 - height);
 
       // Pause ignores incoming chunks
-      const buttons = [...host.querySelectorAll('button')];
       const pauseBtn = buttons.find(b => b.textContent?.includes('暂停'))!;
       pauseBtn.click();
       listener!('ignored-line\n');
@@ -82,6 +120,7 @@ describe('LogStreamModal 虚拟行渲染与环形缓冲', () => {
       clearBtn.click();
       flushRaf();
       expect(viewport.querySelectorAll('[role="log"] > div > div > div')).toHaveLength(0);
+      expect(copyBtn.disabled).toBe(true);
     } finally {
       dispose();
       host.remove();

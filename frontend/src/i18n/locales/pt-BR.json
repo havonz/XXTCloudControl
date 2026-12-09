@@ -656,6 +656,9 @@
     "validation_regex_mismatch": "Formato inválido"
   },
   "log": {
+    "copy_all": "Copiar tudo",
+    "copied": "Registros copiados",
+    "copy_failed": "Não foi possível copiar os registros",
     "title": "Registros em tempo real — {name}",
     "clear": "Limpar",
     "auto_scroll": "Rolagem automática",

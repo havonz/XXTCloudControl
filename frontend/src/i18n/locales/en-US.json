@@ -656,6 +656,9 @@
     "validation_regex_mismatch": "Invalid format"
   },
   "log": {
+    "copy_all": "Copy all",
+    "copied": "Logs copied",
+    "copy_failed": "Could not copy logs",
     "title": "Live Logs - {name}",
     "clear": "Clear",
     "auto_scroll": "Auto Scroll",
